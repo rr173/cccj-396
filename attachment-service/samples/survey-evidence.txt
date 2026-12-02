@@ -1,0 +1,8 @@
+COMMUNITY-SURVEY OFFLINE-EVIDENCE
+marker: SAME-CONTENT-FOR-ALL-HEADLINE-ATTACHMENTS
+case: SURV-COMM-01 / interview-agent-01
+This small evidence file was collected on a disconnected device and is
+uploaded through a resumable chunk protocol. Two attachments may carry
+byte-identical content yet must keep separate authorization records and
+separate storage, so withdrawing one never changes the other.
+END-OF-EVIDENCE

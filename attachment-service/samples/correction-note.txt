@@ -1,0 +1,5 @@
+CORRECTION-SCENE NOTE
+This attachment is first authorized for public release by external staff.
+The respondent later corrects the authorization scope to internal-only.
+The old published index URL must stop serving these bytes immediately.
+END-OF-CORRECTION-NOTE

@@ -1,0 +1,13 @@
+# Runtime data and generated runs
+runs/
+data/
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+demo-transcript.txt
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/

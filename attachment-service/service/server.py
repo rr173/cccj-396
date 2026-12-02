@@ -1,0 +1,443 @@
+"""HTTP service for resumable attachment uploads and role-scoped access.
+
+Run:
+    python -m service.server --data-dir ./data --host 127.0.0.1 --port 8080
+
+Authentication: ``Authorization: Bearer <actor-token>``.  The configured
+admin token (``SURVEY_ADMIN_TOKEN``, default ``admin-dev-token``) acts as the
+``admin`` role for bootstrapping actors/surveys.
+
+The server is deliberately standard-library only so the demo is rerunnable
+offline.  Every download route re-evaluates the current authorization and
+preservation state; stable URLs from old public indexes therefore stop working
+the moment an attachment is withdrawn, corrected away from public, or purged.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import secrets
+import sys
+import traceback
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, quote, urlparse
+
+from .errors import ServiceError, forbidden, gone, not_found, unauthorized
+from .store import Store, now_iso
+
+MAX_BODY_BYTES = 32 * 1024 * 1024  # demo files are tiny; keep a sane ceiling
+
+
+class SurveyHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, server_address, handler_class, store: Store, admin_token: str):
+        super().__init__(server_address, handler_class)
+        self.store = store
+        self.admin_token = admin_token
+
+
+class Handler(BaseHTTPRequestHandler):
+    server: SurveyHTTPServer
+
+    # Quiet-ish logging: go to stderr (the demo redirects it to server.log).
+    def log_message(self, fmt: str, *args) -> None:  # noqa: A003
+        sys.stderr.write(f"[server {self.log_date_time_string()}] {fmt % args}\n")
+
+    # ------------------------------------------------------------- primitives
+    def _send_json(self, status: int, payload) -> None:
+        body = json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except BrokenPipeError:
+            pass
+
+    def _send_bytes(self, status: int, data: bytes, content_type: str = "application/octet-stream",
+                    *, filename: str | None = None, extra_headers: dict[str, str] | None = None) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        if filename:
+            self.send_header("Content-Disposition",
+                             f"attachment; filename=\"{filename}\"; filename*=UTF-8''{quote(filename)}")
+        for key, value in (extra_headers or {}).items():
+            self.send_header(key, value)
+        self.end_headers()
+        try:
+            self.wfile.write(data)
+        except BrokenPipeError:
+            pass
+
+    def _error(self, err: ServiceError) -> None:
+        self._send_json(err.status, {"error": err.to_dict()})
+
+    def _bearer_token(self) -> str | None:
+        header = self.headers.get("Authorization", "")
+        if header.startswith("Bearer "):
+            return header[7:].strip()
+        query = parse_qs(urlparse(self.path).query)
+        if "access_token" in query:
+            return query["access_token"][0]
+        return None
+
+    def _actor(self, required_role: str | None = None) -> dict:
+        token = self._bearer_token()
+        if token and secrets.compare_digest(token, self.server.admin_token):
+            actor = {"id": "admin", "role": "admin", "display_name": "bootstrap-admin"}
+        else:
+            actor = self.server.store.actor_by_token(token) if token else None
+            if actor is None:
+                raise unauthorized()
+        if required_role is not None and actor["role"] != required_role:
+            raise forbidden(
+                "ROLE_REQUIRED",
+                f"this endpoint requires role {required_role!r}, caller has {actor['role']!r}",
+                required_role=required_role, actual_role=actor["role"],
+            )
+        return actor
+
+    def _read_body(self) -> bytes:
+        length = int(self.headers.get("Content-Length") or 0)
+        if length < 0:
+            raise ServiceError(400, "BAD_CONTENT_LENGTH", "invalid Content-Length")
+        if length > MAX_BODY_BYTES:
+            raise ServiceError(413, "PAYLOAD_TOO_LARGE",
+                               f"body exceeds {MAX_BODY_BYTES} bytes")
+        return self.rfile.read(length) if length else b""
+
+    def _json_body(self) -> dict:
+        raw = self._read_body()
+        if not raw:
+            return {}
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ServiceError(400, "BAD_JSON", f"request body is not valid JSON: {exc}") from exc
+        if not isinstance(data, dict):
+            raise ServiceError(400, "BAD_JSON", "JSON body must be an object")
+        return data
+
+    def _path(self) -> str:
+        return urlparse(self.path).path
+
+    # --------------------------------------------------------------- routing
+    def do_GET(self) -> None:  # noqa: N802
+        self._dispatch("GET")
+
+    def do_POST(self) -> None:  # noqa: N802
+        self._dispatch("POST")
+
+    def do_PUT(self) -> None:  # noqa: N802
+        self._dispatch("PUT")
+
+    def _dispatch(self, method: str) -> None:
+        path = self._path()
+        try:
+            handled = self._route(method, path)
+            if not handled:
+                raise not_found("ROUTE_NOT_FOUND", f"{method} {path} is not an endpoint")
+        except ServiceError as exc:
+            self._error(exc)
+        except Exception as exc:  # noqa: BLE001 - never leak a traceback to clients
+            traceback.print_exc()
+            try:
+                self._send_json(500, {"error": {"code": "INTERNAL_ERROR", "message": str(exc)}})
+            except Exception:
+                pass
+
+    def _route(self, method: str, path: str) -> bool:
+        # Exact / parameterized routes.  Each tuple: (method, regex, handler).
+        routes = [
+            ("GET", r"^/health$", self.h_health),
+
+            ("POST", r"^/admin/actors$", self.h_admin_create_actor),
+            ("POST", r"^/admin/surveys$", self.h_admin_create_survey),
+            ("POST", r"^/admin/surveys/(?P<sid>[^/]+)/seal$", self.h_admin_seal),
+
+            ("POST", r"^/agent/uploads$", self.h_agent_init),
+            ("GET", r"^/agent/uploads/(?P<aid>[^/]+)$", self.h_agent_status),
+            ("PUT", r"^/agent/uploads/(?P<aid>[^/]+)/chunks/(?P<seq>\d+)$", self.h_agent_put_chunk),
+            ("GET", r"^/agent/uploads/(?P<aid>[^/]+)/chunks/(?P<seq>\d+)$", self.h_agent_get_chunk),
+            ("POST", r"^/agent/uploads/(?P<aid>[^/]+)/complete$", self.h_agent_complete),
+
+            ("GET", r"^/respondent/attachments$", self.h_resp_list),
+            ("GET", r"^/respondent/attachments/(?P<aid>[^/]+)$", self.h_resp_get),
+            ("POST", r"^/respondent/attachments/(?P<aid>[^/]+)/authorization$", self.h_resp_authorize),
+            ("POST", r"^/respondent/attachments/(?P<aid>[^/]+)/withdraw$", self.h_resp_withdraw),
+
+            ("POST", r"^/arb/disputes$", self.h_arb_create_dispute),
+            ("POST", r"^/arb/preservations$", self.h_arb_create_preservation),
+            ("GET", r"^/arb/preservations$", self.h_arb_list_preservations),
+            ("POST", r"^/arb/preservations/(?P<pid>[^/]+)/end$", self.h_arb_end_preservation),
+            ("GET", r"^/arb/attachments/(?P<aid>[^/]+)/original$", self.h_arb_original),
+
+            ("GET", r"^/public/index$", self.h_public_index),
+            ("GET", r"^/public/attachments/(?P<aid>[^/]+)/download$", self.h_public_download),
+            ("GET", r"^/public/attachments/(?P<aid>[^/]+)$", self.h_public_meta),
+        ]
+        import re
+        for route_method, pattern, handler in routes:
+            if route_method != method:
+                continue
+            match = re.match(pattern, path)
+            if match:
+                handler(**match.groupdict())
+                return True
+        return False
+
+    # ---------------------------------------------------------------- health
+    def h_health(self) -> None:
+        self._send_json(200, {"ok": True, "service": "survey-attachment-service",
+                              "time": now_iso(), "data_dir": str(self.server.store.root)})
+
+    # ------------------------------------------------------------------ admin
+    def h_admin_create_actor(self) -> None:
+        self._actor("admin")
+        body = self._json_body()
+        role = body.get("role")
+        display_name = body.get("display_name") or role
+        if not role:
+            raise ServiceError(400, "BAD_REQUEST", "role is required")
+        actor = self.server.store.create_actor(
+            role, display_name, actor_id=body.get("id"), token=body.get("token"))
+        self._send_json(201, actor)
+
+    def h_admin_create_survey(self) -> None:
+        self._actor("admin")
+        body = self._json_body()
+        title = body.get("title")
+        if not title:
+            raise ServiceError(400, "BAD_REQUEST", "title is required")
+        survey = self.server.store.create_survey(title, survey_id=body.get("id"))
+        self._send_json(201, survey)
+
+    def h_admin_seal(self, sid: str) -> None:
+        self._actor("admin")
+        survey = self.server.store.seal_survey(sid)
+        self._send_json(200, survey)
+
+    # ------------------------------------------------------------------ agent
+    def h_agent_init(self) -> None:
+        actor = self._actor("agent")
+        b = self._json_body()
+        try:
+            status = self.server.store.init_upload(
+                survey_id=b["survey_id"], agent_id=actor["id"],
+                respondent_id=b["respondent_id"], filename=b["filename"],
+                size=int(b["size"]), sha256=b["sha256"], chunk_size=int(b.get("chunk_size", 64 * 1024)))
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ServiceError(400, "BAD_REQUEST", f"invalid upload initiation: {exc}") from exc
+        self._send_json(201, status)
+
+    def _owned_upload(self, aid: str, actor: dict) -> dict:
+        att = self.server.store.upload_status(aid)
+        if att is None:
+            raise not_found("ATTACHMENT_NOT_FOUND", f"attachment {aid} not found")
+        if att["agent_id"] != actor["id"]:
+            raise forbidden("NOT_YOUR_UPLOAD", "the collecting agent may only access its own uploads")
+        return att
+
+    def h_agent_status(self, aid: str) -> None:
+        actor = self._actor("agent")
+        self._send_json(200, self._owned_upload(aid, actor))
+
+    def h_agent_put_chunk(self, aid: str, seq: str) -> None:
+        actor = self._actor("agent")
+        self._owned_upload(aid, actor)
+        data = self._read_body()
+        chunk_sha = self.headers.get("X-Chunk-Sha256")
+        result = self.server.store.put_chunk(aid, int(seq), data, chunk_sha)
+        self._send_json(200, result)
+
+    def h_agent_get_chunk(self, aid: str, seq: str) -> None:
+        actor = self._actor("agent")
+        att = self._owned_upload(aid, actor)
+        row = self.server.store.get_chunk_row(aid, int(seq))
+        if row is None:
+            raise not_found("CHUNK_NOT_FOUND", f"chunk {seq} of {aid} was not received")
+        if att["withdrawn_at"] is not None and not self.server.store.withdrawal_resume_allowed(att):
+            raise ServiceError(410, "ATTACHMENT_WITHDRAWN",
+                                "withdrawn content is not available through the upload interface")
+        data = self.server.store.read_chunk_bytes(row)
+        self._send_bytes(200, data, "application/octet-stream",
+                         extra_headers={"X-Chunk-Sha256": row["sha256"] or ""})
+
+    def h_agent_complete(self, aid: str) -> None:
+        actor = self._actor("agent")
+        self._owned_upload(aid, actor)
+        att = self.server.store.complete_upload(aid)
+        self._send_json(200, att)
+
+    # -------------------------------------------------------------- respondent
+    def h_resp_list(self) -> None:
+        actor = self._actor("respondent")
+        items = self.server.store.list_attachments(respondent_id=actor["id"])
+        self._send_json(200, {"attachments": items, "count": len(items)})
+
+    def h_resp_get(self, aid: str) -> None:
+        actor = self._actor("respondent")
+        att = self.server.store.get_attachment(aid)
+        if att is None:
+            raise not_found("ATTACHMENT_NOT_FOUND", f"attachment {aid} not found")
+        if att["respondent_id"] != actor["id"]:
+            raise forbidden("NOT_YOUR_ATTACHMENT", "respondent may only inspect their own attachments")
+        att["authorization_events"] = self.server.store.authorization_events(aid)
+        self._send_json(200, att)
+
+    def h_resp_authorize(self, aid: str) -> None:
+        actor = self._actor("respondent")
+        b = self._json_body()
+        scope = b.get("scope")
+        if scope not in ("public", "restricted"):
+            raise ServiceError(400, "BAD_SCOPE", "scope must be 'public' or 'restricted'")
+        result = self.server.store.set_authorization(aid, actor["id"], scope, b.get("note"))
+        self._send_json(200, result)
+
+    def h_resp_withdraw(self, aid: str) -> None:
+        actor = self._actor("respondent")
+        b = self._json_body()
+        att = self.server.store.withdraw(aid, actor["id"], b.get("reason"))
+        self._send_json(200, att)
+
+    # -------------------------------------------------------------- arbitrator
+    def h_arb_create_dispute(self) -> None:
+        actor = self._actor("arbitrator")
+        b = self._json_body()
+        try:
+            dispute = self.server.store.create_dispute(
+                survey_id=b["survey_id"], title=b["title"],
+                target_attachment_id=b["target_attachment_id"], arbitrator_id=actor["id"])
+        except KeyError as exc:
+            raise ServiceError(400, "BAD_REQUEST", f"missing field {exc}") from exc
+        self._send_json(201, dispute)
+
+    def h_arb_create_preservation(self) -> None:
+        actor = self._actor("arbitrator")
+        b = self._json_body()
+        try:
+            pres = self.server.store.create_preservation(
+                attachment_id=b["attachment_id"], dispute_id=b["dispute_id"],
+                arbitrator_id=actor["id"], reason=b.get("reason"))
+        except KeyError as exc:
+            raise ServiceError(400, "BAD_REQUEST", f"missing field {exc}") from exc
+        self._send_json(201, pres)
+
+    def h_arb_list_preservations(self) -> None:
+        self._actor("arbitrator")
+        status = parse_qs(urlparse(self.path).query).get("status", [None])[0]
+        self._send_json(200, {"preservations": self.server.store.list_preservations(status=status)})
+
+    def h_arb_end_preservation(self, pid: str) -> None:
+        actor = self._actor("arbitrator")
+        b = self._json_body() if self.headers.get("Content-Length") else {}
+        pres = self.server.store.end_preservation(pid, actor["id"], b.get("reason"))
+        self._send_json(200, pres)
+
+    def h_arb_original(self, aid: str) -> None:
+        self._actor("arbitrator")
+        att = self.server.store.get_attachment(aid)
+        if att is None:
+            raise not_found("ATTACHMENT_NOT_FOUND", f"attachment {aid} not found")
+        pres = self.server.store.active_preservation(aid)
+        if pres is None:
+            raise forbidden("PRESERVATION_REQUIRED",
+                            "original evidence is only available to arbitrators under an active preservation")
+        rel = att.get("storage_path") or self.server.store.rel_attachment_path(aid)
+        path = self.server.store.root / rel
+        if att.get("status") != "accepted" or not path.exists():
+            raise not_found("EVIDENCE_NOT_AVAILABLE",
+                            "the preserved original is not complete or has been purged")
+        data = path.read_bytes()
+        self._send_bytes(
+            200, data,
+            content_type="application/octet-stream",
+            filename=att["filename"],
+            extra_headers={"X-Preservation-Id": pres["id"],
+                           "X-Dispute-Id": pres["dispute_id"],
+                           "X-Content-Sha256": att.get("sha256") or ""},
+        )
+
+    # ----------------------------------------------------------------- public
+    def h_public_index(self) -> None:
+        self._actor("staff")
+        index = self.server.store.public_index()
+        self._send_json(200, {"index": index, "count": len(index), "generated_at": now_iso()})
+
+    def _public_attachment_or_deny(self, aid: str) -> tuple[dict, dict | None]:
+        att = self.server.store.get_attachment(aid)
+        if att is None:
+            raise not_found("ATTACHMENT_NOT_FOUND", f"attachment {aid} not found")
+        entry = self.server.store.get_public_entry(aid)
+        if not Store.publicly_available(att, entry):
+            # Known attachment that used to be public: explicit gone so old
+            # index URLs are demonstrably dead.
+            raise gone(
+                "PUBLIC_ACCESS_REVOKED",
+                "attachment is no longer authorized and published; old index URLs do not grant access",
+                attachment_id=aid,
+                state={"status": att.get("status"), "auth_scope": att.get("auth_scope"),
+                       "public_indexed": bool(att.get("public_indexed")),
+                       "withdrawn_at": att.get("withdrawn_at"),
+                       "purged_at": att.get("purged_at")},
+            )
+        return att, entry  # type: ignore[return-value]
+
+    def h_public_meta(self, aid: str) -> None:
+        self._actor("staff")
+        att, entry = self._public_attachment_or_deny(aid)
+        self._send_json(200, {
+            "attachment_id": att["id"], "filename": att["filename"],
+            "sha256": att["sha256"], "size": att["byte_size"],
+            "download_url": entry["download_path"], "published_at": entry["published_at"],
+        })
+
+    def h_public_download(self, aid: str) -> None:
+        self._actor("staff")
+        att, entry = self._public_attachment_or_deny(aid)
+        path = self.server.store.root / att["storage_path"]
+        if not path.exists():
+            raise not_found("FILE_MISSING", "published attachment bytes are missing")
+        data = path.read_bytes()
+        self._send_bytes(200, data, content_type="application/octet-stream",
+                         filename=att["filename"],
+                         extra_headers={"X-Content-Sha256": att.get("sha256") or entry["sha256"]})
+
+
+def create_server(store: Store, host: str = "127.0.0.1", port: int = 8080,
+                  admin_token: str = "admin-dev-token") -> SurveyHTTPServer:
+    return SurveyHTTPServer((host, port), Handler, store, admin_token)
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="Survey attachment upload/access service")
+    parser.add_argument("--data-dir", default=os.environ.get("SURVEY_DATA_DIR", "./data"))
+    parser.add_argument("--host", default=os.environ.get("SURVEY_HOST", "127.0.0.1"))
+    parser.add_argument("--port", type=int, default=int(os.environ.get("SURVEY_PORT", "8080")))
+    parser.add_argument("--admin-token",
+                        default=os.environ.get("SURVEY_ADMIN_TOKEN", "admin-dev-token"))
+    args = parser.parse_args(argv)
+
+    store = Store(args.data_dir)
+    httpd = create_server(store, args.host, args.port, args.admin_token)
+    actual_port = httpd.server_address[1]
+    print(json.dumps({"event": "listening", "host": args.host, "port": actual_port,
+                      "data_dir": str(store.root)}, ensure_ascii=False), flush=True)
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        httpd.server_close()
+
+
+if __name__ == "__main__":
+    main()
