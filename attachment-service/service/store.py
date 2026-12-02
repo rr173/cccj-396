@@ -33,7 +33,7 @@ from typing import Any, Iterable
 
 from .errors import ServiceError, conflict, forbidden, gone, not_found
 
-ROLES = ("agent", "respondent", "arbitrator", "staff", "admin")
+ROLES = ("agent", "respondent", "arbitrator", "staff", "finance", "admin")
 AUTH_SCOPES = ("pending", "public", "restricted", "revoked")
 
 
@@ -56,7 +56,7 @@ def new_id(prefix: str) -> str:
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS actors (
     id TEXT PRIMARY KEY,
-    role TEXT NOT NULL CHECK (role IN ('agent','respondent','arbitrator','staff','admin')),
+    role TEXT NOT NULL CHECK (role IN ('agent','respondent','arbitrator','staff','finance','admin')),
     display_name TEXT NOT NULL,
     token_hash TEXT NOT NULL UNIQUE,
     created_at TEXT NOT NULL
@@ -205,6 +205,47 @@ class Store:
             conn.execute("PRAGMA journal_mode = WAL")
             conn.executescript(SCHEMA)
             conn.commit()
+        finally:
+            conn.close()
+        self._migrate_actors_role_check()
+
+    def _migrate_actors_role_check(self) -> None:
+        """Rebuild ``actors`` when an older database lacks the ``finance`` role.
+
+        SQLite cannot ALTER a CHECK constraint in place; the table rebuild is
+        the standard 12-step migration and preserves every actor row/token.
+        """
+        conn = sqlite3.connect(self.db_path, timeout=15)
+        try:
+            row = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='actors'"
+            ).fetchone()
+            if row is None or "finance" in (row[0] or ""):
+                return
+            conn.execute("PRAGMA foreign_keys = OFF")
+            conn.execute("BEGIN")
+            conn.execute(
+                """
+                CREATE TABLE actors_new (
+                    id TEXT PRIMARY KEY,
+                    role TEXT NOT NULL CHECK (role IN
+                        ('agent','respondent','arbitrator','staff','finance','admin')),
+                    display_name TEXT NOT NULL,
+                    token_hash TEXT NOT NULL UNIQUE,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                "INSERT INTO actors_new(id, role, display_name, token_hash, created_at) "
+                "SELECT id, role, display_name, token_hash, created_at FROM actors"
+            )
+            conn.execute("DROP TABLE actors")
+            conn.execute("ALTER TABLE actors_new RENAME TO actors")
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
         finally:
             conn.close()
 

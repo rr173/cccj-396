@@ -24,7 +24,9 @@ import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlparse
 
+from .channel import ChannelClient
 from .errors import ServiceError, forbidden, gone, not_found, unauthorized
+from .finance import FinanceStore
 from .store import Store, now_iso
 
 MAX_BODY_BYTES = 32 * 1024 * 1024  # demo files are tiny; keep a sane ceiling
@@ -34,10 +36,15 @@ class SurveyHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, server_address, handler_class, store: Store, admin_token: str):
+    def __init__(self, server_address, handler_class, store: Store, admin_token: str,
+                 finance: FinanceStore | None = None):
         super().__init__(server_address, handler_class)
         self.store = store
         self.admin_token = admin_token
+        if finance is None:
+            channel_url = os.environ.get("SURVEY_CHANNEL_URL", "http://127.0.0.1:18091")
+            finance = FinanceStore(store.db_path, ChannelClient(channel_url))
+        self.finance = finance
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -183,6 +190,24 @@ class Handler(BaseHTTPRequestHandler):
             ("GET", r"^/public/index$", self.h_public_index),
             ("GET", r"^/public/attachments/(?P<aid>[^/]+)/download$", self.h_public_download),
             ("GET", r"^/public/attachments/(?P<aid>[^/]+)$", self.h_public_meta),
+
+            # ------------------------------------------------------- finance (role)
+            ("PUT", r"^/finance/surveys/(?P<sid>[^/]+)/quotas$", self.h_fin_set_quotas),
+            ("GET", r"^/finance/surveys/(?P<sid>[^/]+)/quotas$", self.h_fin_quotas),
+            ("GET", r"^/finance/surveys/(?P<sid>[^/]+)/balances$", self.h_fin_balances),
+            ("POST", r"^/finance/subsidies$", self.h_fin_register_subsidy),
+            ("GET", r"^/finance/subsidies$", self.h_fin_list_subsidies),
+            ("GET", r"^/finance/subsidies/(?P<subid>[^/]+)$", self.h_fin_get_subsidy),
+            ("POST", r"^/finance/subsidies/(?P<subid>[^/]+)/corrections$",
+             self.h_fin_correct_subsidy),
+            ("POST", r"^/finance/batches$", self.h_fin_submit_batch),
+            ("GET", r"^/finance/batches$", self.h_fin_list_batches),
+            ("GET", r"^/finance/batches/(?P<bid>[^/]+)$", self.h_fin_get_batch),
+            ("GET", r"^/finance/payments$", self.h_fin_list_payments),
+            ("GET", r"^/finance/payments/(?P<pno>[^/]+)$", self.h_fin_get_payment),
+            ("POST", r"^/finance/payments/(?P<pno>[^/]+)/reconcile$", self.h_fin_reconcile),
+            ("POST", r"^/finance/reconcile-all$", self.h_fin_reconcile_all),
+            ("GET", r"^/finance/audit$", self.h_fin_audit),
         ]
         import re
         for route_method, pattern, handler in routes:
@@ -411,26 +436,141 @@ class Handler(BaseHTTPRequestHandler):
                          filename=att["filename"],
                          extra_headers={"X-Content-Sha256": att.get("sha256") or entry["sha256"]})
 
+    # ---------------------------------------------------------------- finance
+    def h_fin_set_quotas(self, sid: str) -> None:
+        actor = self._actor("finance")
+        b = self._json_body()
+        subjects = b.get("subjects")
+        if not isinstance(subjects, list):
+            raise ServiceError(400, "BAD_REQUEST",
+                               "body must contain a 'subjects' list of "
+                               "{subject_code, subject_name, quota_cents}")
+        result = self.server.finance.set_quotas(
+            sid, subjects, actor_id=actor["id"], note=b.get("note"))
+        self._send_json(200, result)
+
+    def h_fin_quotas(self, sid: str) -> None:
+        self._actor("finance")
+        self._send_json(200, {"survey_id": sid, "quotas": self.server.finance.balances(sid)})
+
+    def h_fin_balances(self, sid: str) -> None:
+        self._actor("finance")
+        self._send_json(200, {"survey_id": sid, "balances": self.server.finance.balances(sid)})
+
+    def h_fin_register_subsidy(self) -> None:
+        actor = self._actor("finance")
+        b = self._json_body()
+        try:
+            detail = self.server.finance.register_subsidy(
+                survey_id=b["survey_id"], interview_no=b["interview_no"],
+                respondent_id=b["respondent_id"],
+                approved_total_cents=b["approved_total_cents"],
+                subject_code=b["subject_code"], actor_id=actor["id"], note=b.get("note"))
+        except KeyError as exc:
+            raise ServiceError(400, "BAD_REQUEST", f"missing field {exc}") from exc
+        self._send_json(201, detail)
+
+    def h_fin_list_subsidies(self) -> None:
+        self._actor("finance")
+        qs = parse_qs(urlparse(self.path).query)
+        survey_id = qs.get("survey_id", [None])[0]
+        items = self.server.finance.list_subsidies(survey_id)
+        self._send_json(200, {"subsidies": items, "count": len(items)})
+
+    def h_fin_get_subsidy(self, subid: str) -> None:
+        self._actor("finance")
+        self._send_json(200, self.server.finance.get_subsidy_detail(subid))
+
+    def h_fin_correct_subsidy(self, subid: str) -> None:
+        actor = self._actor("finance")
+        b = self._json_body()
+        try:
+            detail = self.server.finance.correct_subsidy(
+                subid, approved_total_cents=b["approved_total_cents"],
+                subject_code=b["subject_code"], actor_id=actor["id"], note=b.get("note"))
+        except KeyError as exc:
+            raise ServiceError(400, "BAD_REQUEST", f"missing field {exc}") from exc
+        self._send_json(200, detail)
+
+    def h_fin_submit_batch(self) -> None:
+        actor = self._actor("finance")
+        b = self._json_body()
+        try:
+            result = self.server.finance.submit_batch(
+                batch_id=b.get("batch_id"), survey_id=b["survey_id"],
+                items=b["items"], actor_id=actor["id"], note=b.get("note"))
+        except KeyError as exc:
+            raise ServiceError(400, "BAD_REQUEST", f"missing field {exc}") from exc
+        self._send_json(200, result)
+
+    def h_fin_list_batches(self) -> None:
+        self._actor("finance")
+        qs = parse_qs(urlparse(self.path).query)
+        survey_id = qs.get("survey_id", [None])[0]
+        items = self.server.finance.list_batches(survey_id)
+        self._send_json(200, {"batches": items, "count": len(items)})
+
+    def h_fin_get_batch(self, bid: str) -> None:
+        self._actor("finance")
+        self._send_json(200, self.server.finance.get_batch(bid))
+
+    def h_fin_list_payments(self) -> None:
+        self._actor("finance")
+        qs = parse_qs(urlparse(self.path).query)
+        items = self.server.finance.list_payments(
+            survey_id=qs.get("survey_id", [None])[0],
+            state=qs.get("state", [None])[0],
+            subsidy_id=qs.get("subsidy_id", [None])[0])
+        self._send_json(200, {"payments": items, "count": len(items)})
+
+    def h_fin_get_payment(self, pno: str) -> None:
+        self._actor("finance")
+        payment = self.server.finance.get_payment(pno)
+        if payment is None:
+            raise not_found("PAYMENT_NOT_FOUND", f"payment {pno} not found")
+        self._send_json(200, payment)
+
+    def h_fin_reconcile(self, pno: str) -> None:
+        actor = self._actor("finance")
+        self._send_json(200, self.server.finance.reconcile_payment(pno, actor_id=actor["id"]))
+
+    def h_fin_reconcile_all(self) -> None:
+        actor = self._actor("finance")
+        self._send_json(200, self.server.finance.reconcile_all(actor_id=actor["id"]))
+
+    def h_fin_audit(self) -> None:
+        self._actor("finance")
+        qs = parse_qs(urlparse(self.path).query)
+        limit = int(qs.get("limit", ["100"])[0])
+        self._send_json(200, {"audit": self.server.finance.finance_audit_tail(min(limit, 500))})
+
 
 def create_server(store: Store, host: str = "127.0.0.1", port: int = 8080,
-                  admin_token: str = "admin-dev-token") -> SurveyHTTPServer:
-    return SurveyHTTPServer((host, port), Handler, store, admin_token)
+                  admin_token: str = "admin-dev-token", *,
+                  finance: FinanceStore | None = None) -> SurveyHTTPServer:
+    return SurveyHTTPServer((host, port), Handler, store, admin_token, finance=finance)
 
 
 def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description="Survey attachment upload/access service")
+    parser = argparse.ArgumentParser(description="Survey attachment upload/access + finance service")
     parser.add_argument("--data-dir", default=os.environ.get("SURVEY_DATA_DIR", "./data"))
     parser.add_argument("--host", default=os.environ.get("SURVEY_HOST", "127.0.0.1"))
     parser.add_argument("--port", type=int, default=int(os.environ.get("SURVEY_PORT", "8080")))
     parser.add_argument("--admin-token",
                         default=os.environ.get("SURVEY_ADMIN_TOKEN", "admin-dev-token"))
+    parser.add_argument("--channel-url",
+                        default=os.environ.get("SURVEY_CHANNEL_URL",
+                                               "http://127.0.0.1:18091"),
+                        help="base URL of the local mock payout channel")
     args = parser.parse_args(argv)
 
     store = Store(args.data_dir)
-    httpd = create_server(store, args.host, args.port, args.admin_token)
+    finance = FinanceStore(store.db_path, ChannelClient(args.channel_url))
+    httpd = create_server(store, args.host, args.port, args.admin_token, finance=finance)
     actual_port = httpd.server_address[1]
     print(json.dumps({"event": "listening", "host": args.host, "port": actual_port,
-                      "data_dir": str(store.root)}, ensure_ascii=False), flush=True)
+                      "data_dir": str(store.root), "channel_url": args.channel_url},
+                     ensure_ascii=False), flush=True)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

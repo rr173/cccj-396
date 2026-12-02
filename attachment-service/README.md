@@ -1,14 +1,20 @@
-# 社区调查附件上传与访问服务（可复跑）
+# 社区调查服务：附件上传访问 + 访谈补助财务发放（可复跑）
 
-一个**仅依赖 Python 3.10+ 标准库**的附件服务，实现社区调查中心在断线采集、
-断点续传、受访者授权/撤回、争议保全、公开索引失效与清理留存等场景下的全部
-硬性规则，并附带一个用**真实小文件**端到端验证所有不变量的可复跑演示。
+一个**仅依赖 Python 3.10+ 标准库**的社区调查中心本地服务：在原有附件断线采集、
+断点续传、受访者授权/撤回、争议保全、公开索引失效与清理留存能力之上，新增**访谈
+参与补助的财务发放功能**——财务角色按调查设置经费科目额度、登记 `(调查, 访谈编号,
+受访者)` 三元组对应的核定总额与科目、按批提交发放，并用一个**可独立启动、持久化的
+本地模拟出款渠道**完成扣款凭据、回执丢失、对账、更正待定与作废结算的全流程。
+附件是否上传或授权公开一律不决定补助资格。
 
-- 技术栈：`http.server.ThreadingHTTPServer` + SQLite（WAL）+ 本地文件存储
-- 无第三方依赖、无需联网、无需 pip
-- 一键演示：`bash run_demo.sh`（约 10–20 秒，95 项断言全部通过）
-- 单元/接口测试：`bash run_tests.sh`（11 个测试用例）
-- 手工 curl 走查：`bash scripts/curl_walkthrough.sh`
+- 技术栈：`http.server.ThreadingHTTPServer` + SQLite（WAL）+ 本地文件存储；
+  财务域与附件域共用同一个 `service.sqlite3` 与调查/受访者身份；模拟渠道是独立
+  进程、独立 `channel.sqlite3`
+- 附件一键演示：`bash run_demo.sh`（约 10–20 秒，95 项断言全部通过）
+- **财务一键演示（题目指定剧情，118 项断言）**：`bash run_finance_demo.sh`
+- 单元/接口测试：`bash run_tests.sh`（34 个测试用例：附件 11 + 渠道 7 + 财务存储 13 + 财务 HTTP 3）
+- 附件手工 curl 走查：`bash scripts/curl_walkthrough.sh`
+- 财务手工 curl 走查：`bash scripts/finance_curl_walkthrough.sh`
 
 ---
 
@@ -34,26 +40,51 @@
 ## 2. 快速复跑
 
 ```bash
-# 方式一：一键端到端演示（推荐）。会清空并重建 runs/demo，启动真实服务子进程，
+# 方式一：附件一键端到端演示（推荐）。会清空并重建 runs/demo，启动真实服务子进程，
 # 用 samples/survey-evidence.txt（416 字节）等真实文件走完所有场景。
 bash run_demo.sh
 
 # 方式二：直接调用模块（可指定目录/端口/保留数据）
 python3 -m service.demo --data-dir runs/demo --port 18080
 
-# 运行测试
+# 运行全部测试（附件 + 财务 + 模拟渠道，34 个用例）
 bash run_tests.sh
 
-# 可选：curl 手动走查（自动 bootstrap 固定令牌、起停服务）
+# 可选：附件 curl 手动走查（自动 bootstrap 固定令牌、起停服务）
 bash scripts/curl_walkthrough.sh
+
+# ===== 财务发放功能 =====
+# 财务端到端演示：自动启动“财务服务 + 独立模拟渠道”两个子进程，
+# 演绎扣成丢回执→更正待定→双重启→对账结算→新批次补差额，以及
+# 旧款确认作废的对照分支；结束写出 runs/finance-demo/FINANCE_DEMO_RESULT.json。
+bash run_finance_demo.sh
+# 等价模块调用（端口默认随机；可固定并保留数据复跑）
+python3 -m service.finance_demo --data-dir runs/finance-demo \
+    --port 18081 --channel-port 18091 --keep-data
+# 财务 curl 手工走查（同样自动起停两个进程，默认端口 18081/18091）
+bash scripts/finance_curl_walkthrough.sh
+# 也可以分别独立启动两个进程（渠道是可独立启动、持久化的本地模拟渠道）
+python3 -m service.channel --data-dir runs/channel --host 127.0.0.1 --port 18091
+python3 -m service.server  --data-dir runs/data   --host 127.0.0.1 --port 18080 \
+    --admin-token admin-dev-token --channel-url http://127.0.0.1:18091
 ```
 
-成功时最后一行是：
+附件演示成功时最后一行是：
 
 ```
 ##############################################################################
 DEMO PASSED — 95 checks all succeeded
 结果清单: /workspace/attachment-service/runs/demo/DEMO_RESULT.json
+```
+
+财务演示成功时最后一行是：
+
+```
+######################################################################################
+FINANCE DEMO PASSED — 118 checks all succeeded
+结果清单: /workspace/attachment-service/runs/finance-demo/FINANCE_DEMO_RESULT.json
+财务库: /workspace/attachment-service/runs/finance-demo/service.sqlite3
+渠道库: /workspace/attachment-service/runs/finance-demo/channel/channel.sqlite3
 ```
 
 每次运行产物在 `runs/demo/`：
@@ -114,7 +145,11 @@ python3 -m service.bootstrap --data-dir ./data
 `admin-dev-token`）；业务角色令牌由 `POST /admin/actors` 创建时一次性返回
 （数据库只存 SHA-256 哈希），bootstrap 种子使用
 `demo-token-agent-01`、`demo-token-resp-01`、`demo-token-arb-01`、
-`demo-token-staff-01` 等固定令牌。
+`demo-token-staff-01`、`demo-token-fin-01`（finance 财务角色）等固定令牌。
+财务服务启动时用 `--channel-url`（或 `SURVEY_CHANNEL_URL`，默认
+`http://127.0.0.1:18091`）指向模拟渠道；渠道需先独立启动
+（`python -m service.channel --data-dir <dir>/channel`），不启动渠道时
+附件功能不受影响，财务批次调用渠道才会把付款留为待确认。
 
 ### 路由一览
 
@@ -141,6 +176,31 @@ python3 -m service.bootstrap --data-dir ./data
 | GET | `/public/index` | staff | 当前活的公开索引 |
 | GET | `/public/attachments/{id}` | staff | 公开元数据 |
 | GET | `/public/attachments/{id}/download` | staff | 公开下载；状态不满足时 `410 PUBLIC_ACCESS_REVOKED` |
+| PUT | `/finance/surveys/{sid}/quotas` | **finance** | 设置/追加该调查各经费科目额度 `{subjects:[{subject_code,subject_name,quota_cents}]}`（整数分，留 `quota_events` 版本） |
+| GET | `/finance/surveys/{sid}/quotas` / `/balances` | finance | 各科目额度、已实付、待确认占用、承诺合计、可用额度 |
+| POST | `/finance/subsidies` | finance | 登记补助 `{survey_id,interview_no,respondent_id,approved_total_cents,subject_code}`；三元组已存在且值变化时即更正（新版本） |
+| GET | `/finance/subsidies` | finance | 补助列表（可 `?survey_id=`），含已付/待确认/待发差额 |
+| GET | `/finance/subsidies/{subid}` | finance | 补助详情：全部修订版本、更正结算、每笔付款与凭据 |
+| POST | `/finance/subsidies/{subid}/corrections` | finance | 显式更正总额/科目；有未决旧付款时返回 `correction_status=pending_confirmation` |
+| POST | `/finance/batches` | finance | 提交批次 `{batch_id?,survey_id,items:[{interview_no,respondent_id}],note?}`；同步按序处理，逐条目返回结果；相同 `batch_id` 重发返回原批结果（`replayed:true`），同 id 不同体 `409 BATCH_ID_PAYLOAD_MISMATCH` |
+| GET | `/finance/batches` / `/finance/batches/{bid}` | finance | 批次列表 / 原批结果快照与条目当前状态 |
+| GET | `/finance/payments` | finance | 付款台账（可 `?survey_id=&state=awaiting_confirmation|paid|voided&subsidy_id=`） |
+| GET | `/finance/payments/{pno}` | finance | 单笔付款：状态、科目快照、金额、渠道凭据 `receipt` |
+| POST | `/finance/payments/{pno}/reconcile` | finance | 向渠道按付款编号对账：找回扣款凭据→确认 paid 并结算更正；读到 void→作废结算；渠道无记录→保持待确认（`CHANNEL_NO_RECORD`） |
+| POST | `/finance/reconcile-all` | finance | 扫描全部待确认付款逐笔对账 |
+| GET | `/finance/audit` | finance | 财务审计流水（`finance.*`） |
+
+模拟渠道自身的接口（独立进程 `python -m service.channel`，默认 `127.0.0.1:18091`）：
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/health` | 渠道健康 |
+| POST | `/channel/payments` | 幂等提交 `{payment_no,amount_cents,payee_ref}`；同编号至多扣一次，返回 `deducted`+凭据或既有 `void` |
+| GET | `/channel/payments/{no}` | 按编号查已扣款凭据或作废确认；无记录 `404 CHANNEL_PAYMENT_NOT_FOUND` |
+| GET | `/channel/payments` | 渠道全部记录 |
+| POST | `/control/arm` | **模拟专用**故障武装：`{payment_no,fault:"lose_reply"\|"blackhole"}`（前者扣成后丢回执、后者不留记录丢请求） |
+| POST | `/control/payments/{no}/void` | 渠道侧确认作废；已扣款时 `409 CHANNEL_ALREADY_DEDUCTED`（互斥）；对无记录编号也可登记正式作废 |
+| GET | `/control/payments` | 渠道台账（控制面视图） |
 
 错误响应统一为 `{"error":{"code":"...","message":"...","details":{...}}}`，
 常见码：`UNAUTHORIZED(401)`、`ROLE_REQUIRED/NOT_YOUR_*(403)`、
@@ -149,6 +209,17 @@ python3 -m service.bootstrap --data-dir ./data
 `ATTACHMENT_WITHDRAWN(410)`、`POST_WITHDRAWAL_COMPLETION_DENIED(409)`、
 `DISPUTE_TARGET_MISMATCH(409)`、`PRESERVATION_ALREADY_ACTIVE(409)`、
 `SURVEY_SEALED(409)`、`PRESERVATION_REQUIRED(403)`。
+
+财务域常见码：`BAD_AMOUNT_CENTS/BAD_REQUEST/BAD_BATCH_ID/BAD_SUBJECT_CODE(400)`、
+`RESPONDENT_NOT_FOUND/SUBSIDY_NOT_FOUND/PAYMENT_NOT_FOUND/BATCH_NOT_FOUND(404)`、
+`RESPONDENT_REQUIRED(403)`、`SUBJECT_QUOTA_NOT_FOUND(409)`、
+`INSUFFICIENT_QUOTA` 是**条目级结果码**（HTTP 200 批结果内的 `outcome`，不中断整批）、
+`BATCH_ID_PAYLOAD_MISMATCH(409)`、`CORRECTED_TOTAL_BELOW_PAID(409)`、
+`CHANNEL_ALREADY_DEDUCTED(409)`、`CHANNEL_PAYMENT_NOT_FOUND(404，仅渠道口)`、
+`CHANNEL_AMOUNT_MISMATCH(409)`。批次条目 `outcome` 取值：
+`paid` / `awaiting_confirmation`（待确认，回执丢失或渠道不可达）/ `voided` /
+`insufficient_quota` / `no_payable_balance`（已有未决或已覆盖付款，防重复）/
+`not_registered` / `processing`（内部瞬时态）。
 
 ### 最小 curl 示例
 
@@ -214,28 +285,36 @@ EXISTS (
 
 ```
 attachment-service/
-├── run_demo.sh                # 一键端到端演示（95 项断言）
-├── run_tests.sh               # 全部 unittest
-├── demo-transcript.txt        # 最近一次演示的完整输出转录
+├── run_demo.sh                # 附件一键端到端演示（95 项断言）
+├── run_finance_demo.sh        # 财务发放一键端到端演示（118 项断言，双进程+重启）
+├── run_tests.sh               # 全部 unittest（34 个用例）
+├── demo-transcript.txt        # 最近一次附件演示的完整输出转录
 ├── README.md
-├── samples/                   # 真实小文件（演示上传的源文件）
+├── samples/                   # 真实小文件（附件演示上传的源文件）
 │   ├── survey-evidence.txt    # 416B，场景 1/2 的相同内容
 │   └── correction-note.txt    # 更正场景的不同内容
 ├── scripts/
-│   └── curl_walkthrough.sh   # 可执行的 curl 手动走查
+│   ├── curl_walkthrough.sh        # 附件 curl 手动走查
+│   └── finance_curl_walkthrough.sh # 财务 curl 手动走查（渠道+服务双进程）
 ├── service/
 │   ├── __init__.py
 │   ├── errors.py              # ServiceError 与状态码助手
-│   ├── store.py               # SQLite schema、领域规则、清理（核心）
-│   ├── server.py              # 标准库 HTTP 服务与路由/鉴权
+│   ├── store.py               # SQLite schema、附件领域规则、清理（核心）；含 finance 角色与旧库迁移
+│   ├── finance.py             # 财务发放领域：额度/补助版本/批次/付款/更正结算（整数分、事务、并发）
+│   ├── channel.py             # 独立持久化模拟出款渠道（HTTP 服务+SQLite+幂等/互斥/故障注入+客户端）
+│   ├── server.py              # 标准库 HTTP 服务与全部路由/鉴权（附件 + /finance）
 │   ├── cleanup.py             # 清理 CLI：python -m service.cleanup
-│   ├── bootstrap.py          # 本地固定角色播种 CLI
-│   └── demo.py                # 端到端可复跑演示与断言
+│   ├── bootstrap.py           # 本地固定角色播种 CLI（含 fin-01 财务）
+│   ├── demo.py                # 附件端到端可复跑演示与断言
+│   └── finance_demo.py        # 财务端到端可复跑演示与断言（题目指定双分支剧情）
 ├── tests/
 │   ├── world.py               # 测试世界构造
-│   ├── test_store.py         # 10 个存储/规则/重启测试
-│   └── test_api.py            # 真实 HTTP 服务 + 重启模拟测试
-└── runs/                      # 运行产物（演示数据、日志、结果 JSON）
+│   ├── test_store.py          # 附件存储/规则/重启测试（10 个）
+│   ├── test_api.py            # 附件真实 HTTP 服务 + 重启模拟（1 个）
+│   ├── test_channel.py        # 模拟渠道幂等/互斥/故障/持久化（7 个）
+│   ├── test_finance_store.py  # 财务账本/顺序/并发/更正状态机/重启/对账扫批（13 个）
+│   └── test_finance_api.py    # 财务真实 HTTP + 渠道 + 财务服务重启（3 个）
+└── runs/                      # 运行产物（demo、finance-demo、curl-* 等，已 gitignore）
 ```
 
 ## 7. 备注
@@ -245,3 +324,131 @@ attachment-service/
 - 所有时间戳为 UTC ISO-8601（微秒），排序比较为同格式字符串比较。
 - 演示与测试均不访问网络、不依赖已安装的第三方包；在全新 Python 3.10+
   环境中克隆目录即可复跑。
+
+---
+
+## 8. 访谈补助财务发放（新增功能）
+
+财务功能与附件服务同进程、同数据库、同身份体系：新增 `finance` 角色
+（`store.ROLES` 与 `actors.role` CHECK 已扩展；旧库启动时自动重建 `actors`
+表完成迁移，不丢令牌），全部财务路由要求 `finance` 角色——管理员令牌也不能
+代替财务身份。所有金额一律为**整数分**，存储为 `INTEGER` 并带 `CHECK`，
+接口层拒绝 float / bool / 字符串金额。
+
+### 8.1 题目规则 → 实现与证据
+
+| 题目要求 | 实现位置 | 演示/测试证据 |
+|---|---|---|
+| 只有财务人员可按调查设置各经费科目额度 | `FinanceStore.set_quotas`（`service/finance.py`）；`PUT /finance/surveys/{sid}/quotas` 经 `_actor("finance")`；额度行 `subject_quotas` + 版本事件 `quota_events` | 演示准备段 4 条 RBAC 断言（401/代理 403/受访者 403/管理员 403）；`test_finance_api.py::test_role_enforcement_and_happy_path`；`test_finance_store.py::test_quota_set_topup_and_integer_validation` |
+| 登记同一受访者每次访谈的核定总额与经费科目；以调查+访谈编号+受访者识别同一份补助 | `subsidies` 表 `UNIQUE(survey_id, interview_no, respondent_id)`；`register_subsidy` 三元组 upsert，值变化即生成 `subsidy_revisions` 新版本；不读取任何附件状态 | 演示登记 X/Y/Z/W/R/V/DUP 共 7 份；`test_subsidy_identity_triple_and_attachment_independence`（名下 0 附件仍可登记发放）；演示断言 X 的受访者附件数为 0 |
+| 提交一批访谈补助待发；批内按提交顺序争取额度，不足条目单独返回，其余发放 | `submit_batch` 顺序调用 `_process_batch_item`；额度判定与付款预留同在一个 `BEGIN IMMEDIATE` 事务；条目结果互不影响 | 演示场景 1（X 待确认/Y 付/Z 不足/W 付）、场景 2（Z 再拦、V/R 付）；`test_batch_order_competes_for_quota_and_isolates_failures` |
+| 发放只支付核定总额中尚未实付的差额 | 每笔新付款金额 = 当前生效修订总额 − 已 `paid` − 已 `awaiting_confirmation`（后者防止在途笔被重复发放）；查询同时给出 `unpaid_difference_cents` 与 `payable_now_cents` | 甲剧情 X：10000 旧款确认后，新批只付 6000；`test_lost_receipt_deducted_then_correction_completes_on_new_subject` |
+| 科目可用额度扣除已实付和仍可能扣款的金额 | `balances`/`_subject_usage`：`available = quota − Σ payments(state IN ('paid','awaiting_confirmation'))`，按付款上的**科目快照**聚合；`voided` 释放 | 演示每个检查点的六列余额表与精确断言；`test_no_channel_record_is_not_void_and_void_settles_full_correction` |
+| 同一访谈在多批次/并发请求下不能多付、多占额度 | 预留事务内完成“算差额→查额度→插 `awaiting` 付款行”并立即提交，**再**调渠道；SQLite 写锁串行化；付款号 `PAY-{batch_id}-{seq}` 确定性唯一；同批 id 重放走幂等返回 | `test_concurrent_batches_same_subsidy_pay_at_most_once`（8 线程同访谈）、`test_concurrent_distinct_subsidies_never_overcommit_quota`（20 笔抢 10 份额度，恰付 10 笔）；演示场景 4 双线程 |
+| 重发同一批次查询原批结果；按更正后差额发放须另提批次 | `batches.batch_id` 主键 + `request_hash`；重放返回 `result_json` 原快照（`replayed:true`），同 id 异体 `409 BATCH_ID_PAYLOAD_MISMATCH`；更正差额用新 `batch_id`（FA-B3/FB-B3） | 演示场景 2 重放 FA-B1 与异体冲突；`test_replay_same_batch_returns_original_result`、`test_batch_replay_over_http_returns_stored_result` |
+| 财务可查询待发/待确认/最终结果、实际出款凭据、各科目余额 | `GET /finance/subsidies[/{id}]`（版本/结算/付款/聚合）、`GET /finance/payments[/{no}]`（含渠道 receipt）、`GET /finance/batches[/{id}]`、`GET /finance/surveys/{sid}/balances`、`GET /finance/audit` | 演示场景 6 逐笔交叉核对财务↔渠道凭据；API 测试断言 receipt 落库与余额 |
+| 核定总额/科目可更正；已出款永久记原科目；更正后总额不得低于实际已付 | 每次更正写不可变 `subsidy_revisions`；`payments.subject_code/revision_no/amount_cents` 为发放时快照；无未决付款且 `new_total < confirmed_paid` 立即 `409 CORRECTED_TOTAL_BELOW_PAID`；Y 35000 后改 30000 被拒 | 演示场景 2 Y 更正+补差+越界拒绝；`test_correction_below_confirmed_paid_rejected_immediately` |
+| 旧付款等待渠道确认时允许先报告更正待定；按最终扣款/作废结算，可确定时完成更正或明确拒绝 | 有 `awaiting` 付款时新修订为 `pending` 并建 `correction_settlements`；`reconcile_payment` 取渠道结论后 `_resolve_settlements_locked`：全部关联笔终态后，若已付 ≤ 新总额则修订生效（completed），否则修订 `rejected`、旧版本仍为当前，需再提足额更正（修订号取 MAX+1） | 演示场景 3（扣款→completed）与场景 5（作废→completed）；`test_pending_correction_rejected_when_old_payment_exceeds_new_total`（拒绝后 v3 更正补 2000） |
+| 更正成功后不能再按被替换的金额/科目扣旧款 | 旧付款终态后只做 GET 对账，绝不重新提交；新差额使用新付款号、新科目；渠道侧同付款号幂等至多扣一次 | 全部测试与演示的付款轨迹断言（Q：旧 10000/T voided + 新 16000/L paid） |
+| 某笔失联时其他访谈仍可发放，但不能挪用其仍可能扣款的额度 | 待确认金额持续计入科目占用；同科目超余额条目被 `insufficient_quota` 单独拦截，其他科目/合额度条目照常 | 演示 FA-B2（Z 拦、V/R 付）与 FB-B2（U 95000 被 10000 占用拦成 available=90000）；对应存储测试 |
+| 可独立启动、持久化的本地模拟渠道；同付款号至多扣一次；可查凭据或确认作废；扣款与作废互斥；渠道无记录≠以后不会收到 | `service/channel.py`：独立 CLI/HTTP 进程 + 独立 `channel.sqlite3`；`submit` 幂等；`deducted/void` 终态互斥；`GET` 404 不被财务当作废；`/control/arm` 故障注入 `lose_reply`（先提交扣款再断连）/`blackhole`（不留记录断连）；`/control/payments/{no}/void` | `tests/test_channel.py` 7 例；`test_finance_api.py` 真实双 HTTP + 重启；`run_finance_demo.sh` 全程 118 断言，含两次双进程重启与渠道 SQLite 直查 |
+
+### 8.2 数据模型（财务表，均在 `service.sqlite3`）
+
+- `subject_quotas(survey_id, subject_code PK 复合, subject_name, quota_cents, version, ...)`
+  与 `quota_events`（每次额度变更的版本流水）。
+- `subsidies(id, survey_id, interview_no, respondent_id, current_revision_no,
+  UNIQUE(survey_id, interview_no, respondent_id))`。
+- `subsidy_revisions(subsidy_id, revision_no, approved_total_cents, subject_code,
+  status ∈ effective/pending/rejected/superseded, settlement_status, reason, ...)`。
+- `correction_settlements(id, subsidy_id, revision_no, payment_nos_json,
+  status ∈ pending/completed/rejected, result_json, ...)`。
+- `batches(batch_id PK, request_hash, status, result_json)` 与
+  `batch_items(batch_id, seq, outcome, payment_no, detail_json, UNIQUE(batch_id,seq))`。
+- `payments(payment_no PK 确定性编号, id UNIQUE, batch_id, subsidy_id,
+  revision_no, subject_code 不可变科目快照, amount_cents,
+  state ∈ awaiting_confirmation/paid/voided, receipt_json, channel_receipt_id, ...)`。
+
+额度与已付**不设冗余余额列**，全部由付款台账实时聚合，避免余额与流水不一致；
+WAL + `busy_timeout` + `BEGIN IMMEDIATE` 保证跨线程/跨进程串行化关键判定。
+
+### 8.3 一笔批次条目的处理时序
+
+1. 短事务 `BEGIN IMMEDIATE`：按三元组查补助 → 取当前 **effective** 修订 →
+   聚合该补助 `paid/awaiting` → 算本次应付差额 → 聚合科目占用并与额度比较；
+2. 任一不满足（未登记 / 差额≤0 / 额度不足）：写 `batch_items` 结果后提交，
+   继续下一条；
+3. 可发放：生成确定性付款号，插入 `state=awaiting_confirmation` 的付款行与
+   `processing` 条目，写审计，提交（**额度在此刻已被占用**）；
+4. 事务外经 `ChannelClient` HTTP 调用渠道：
+   - 收到 deducted 凭据 → 短事务置 `paid`、存 receipt、更新条目，并尝试结算
+     关联的待决更正；
+   - 收到 void → 置 `voided` 并同样结算；
+   - 连接断开/超时/渠道不可达 → 保持 `awaiting_confirmation` 并记录原因，
+     批次整体仍 200 返回，该条目 `outcome=awaiting_confirmation`；
+5. 批次结束把逐条目结果快照写入 `batches.result_json`。
+
+### 8.4 更正与旧付款结算状态机
+
+```
+登记补助 v1(effective)
+   │  批次发放 P1（快照 v1 的总额/科目）
+   ▼
+P1 = awaiting_confirmation（回执丢失/渠道无记录/不可达）
+   │  财务提交更正 v2
+   ├─ 无任何 awaiting 付款：v2 立即 effective（且 new_total ≥ 已 confirmed paid，否则 409）
+   └─ 有 awaiting 付款：v2 = pending + correction_settlement(pending)，
+                        当前生效版本仍为 v1（新批次对该补助算得差额 0，不会重复发）
+   │  对账 reconcile(P1)：
+   ├─ 渠道 deducted（金额校验一致）→ P1=paid（永久记原科目）
+   │     全部关联笔终态后：confirmed_paid ≤ v2.total ?
+   │        是 → v2 effective、旧版 superseded、settlement=completed
+   │        否 → v2 rejected、settlement=rejected（明确拒绝），当前仍 v1；
+   │              财务须再提交 ≥ 实际已付的新修订（修订号单调递增）
+   ├─ 渠道 void → P1=voided（释放原科目占用）→ v2 一定可完成（paid=0）
+   └─ 渠道 404 / 不可达 → 保持 pending（404 不是作废）
+   │
+   ▼ 更正 completed 后
+新批次（新 batch_id）按 v2 总额 − 已 paid 的差额、以 v2 科目生成新付款
+```
+
+### 8.5 财务演示剧情（`bash run_finance_demo.sh`，118 项断言）
+
+产物在 `runs/finance-demo/`：`service.sqlite3`（财务+附件同库）、
+`channel/channel.sqlite3`（渠道独立台账）、`finance-server-gen-*.log`、
+`channel-gen-*.log`、`FINANCE_DEMO_RESULT.json`（全部断言明细 + 最终余额/台账）。
+
+- **调查 A（`SURV-FIN-A`，扣成丢回执分支）**：T 科目初始额度 60000、L 200000；
+  FA-B1 顺序 X 10000/T（故障 `lose_reply`，渠道实扣但财务待确认）、Y 30000/T（付）、
+  Z 25000/T（可用 20000，单独不足）、W 100000/L（付）；FA-B2 中 Z 再被拦、
+  V 10000/T 与 R 8000/L 付；重放 FA-B1 返回原结果；Y 更正 30000→35000 同科目
+  立即生效并由 FA-BY 补 5000，随后把 Y 改回 30000 被 `CORRECTED_TOTAL_BELOW_PAID` 拒绝；
+  X 更正 10000/T→16000/L 报待定；**双进程重启**后对账找回凭据，更正完成，
+  重启核对余额（T 已付 55000/可用 5000；L 已付 108000/可用 92000）；FA-B3 新批付
+  X 差额 6000/L；并发 FA-CC-1/2 同访谈 DUP 5000 只付一笔（T 恰满 60000）；
+  T 额度追加到 90000 后 FA-B4 补发 Z 25000；A 终态 T 已付 85000/可用 5000、
+  L 已付 114000/可用 86000，7 份补助全部结清。
+- **调查 B（`SURV-FIN-B`，旧款作废对照分支）**：Q 10000/T 的旧付款用
+  `blackhole` 制造“渠道无记录+回执丢失”，对账返回 `CHANNEL_NO_RECORD` 且继续占额；
+  U 95000/T 因可用仅 90000 被拦；Q 同样更正为 16000/L 报待定；先验证对 A 已扣款
+  编号作废被 409 拒绝（互斥），再对 Q 旧编号确认作废；对账后更正完成、旧科目释放；
+  FB-B3 付 Q 全额 16000/L，FB-B4 付 U 95000/T；B 终态 T 已付 95000/可用 5000、
+  L 已付 16000/可用 184000。
+- **最终复核**：再次双重启后 API 余额不变；财务 12 笔付款状态
+  `paid=11/voided=1` 与渠道 12 条记录 `deducted=11/void=1` 逐笔凭据/金额/凭据号
+  交叉一致；渠道 SQLite 文件直查持久化；11 个批次行（重放不新增）。
+
+### 8.6 测试与手工操作
+
+```bash
+bash run_tests.sh                                   # 34 个用例全量
+python3 -m unittest tests.test_finance_store -v     # 仅财务存储不变量（含并发）
+python3 -m unittest tests.test_finance_api -v       # 仅财务 HTTP + 真实渠道 + 重启
+python3 -m unittest tests.test_channel -v           # 仅模拟渠道
+bash scripts/finance_curl_walkthrough.sh             # 手工 curl 全流程（含丢回执/对账/更正）
+```
+
+`tests/test_finance_store.py` 用 `DirectChannelGateway` 直驱 `ChannelStore`
+做快速并发/状态机断言；`tests/test_finance_api.py` 起真实渠道 HTTP 与财务 HTTP
+线程服务并模拟财务服务重启；两个演示脚本则以真实子进程、真实端口、真实 SQLite
+文件复跑题目指定的完整剧情。
