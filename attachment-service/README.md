@@ -1,20 +1,25 @@
-# 社区调查服务：附件上传访问 + 访谈补助财务发放（可复跑）
+# 社区调查服务：附件上传访问 + 访谈补助财务发放 + 二选一问题分组发布隐私审查（可复跑）
 
 一个**仅依赖 Python 3.10+ 标准库**的社区调查中心本地服务：在原有附件断线采集、
-断点续传、受访者授权/撤回、争议保全、公开索引失效与清理留存能力之上，新增**访谈
-参与补助的财务发放功能**——财务角色按调查设置经费科目额度、登记 `(调查, 访谈编号,
-受访者)` 三元组对应的核定总额与科目、按批提交发放，并用一个**可独立启动、持久化的
-本地模拟出款渠道**完成扣款凭据、回执丢失、对账、更正待定与作废结算的全流程。
-附件是否上传或授权公开一律不决定补助资格。
+断点续传、受访者授权/撤回、争议保全、公开索引失效与清理留存能力，以及**访谈
+参与补助的财务发放功能**之上，新增**二选一问题（0 反对 / 1 赞成）分组统计的
+发布隐私审查**——管理员登记问题与参与名单，受访者提交带版本标识的答复并可撤回
+重答，管理员按发布编号请求分组发布；服务把拟发布记录叠加到本调查全部已发布记录
+上，用 0-1 约束可行性求解证明每个答复版本仍可独立取 0 和取 1，只有不会让外界
+据此确定任何个人答案时才公布精确赞成票数，否则拒绝并返回导致拒绝的强制版本。
 
 - 技术栈：`http.server.ThreadingHTTPServer` + SQLite（WAL）+ 本地文件存储；
-  财务域与附件域共用同一个 `service.sqlite3` 与调查/受访者身份；模拟渠道是独立
-  进程、独立 `channel.sqlite3`
+  附件、财务、投票三个域共用同一个 `service.sqlite3` 与调查/受访者身份；模拟
+  出款渠道是独立进程、独立 `channel.sqlite3`
 - 附件一键演示：`bash run_demo.sh`（约 10–20 秒，95 项断言全部通过）
 - **财务一键演示（题目指定剧情，118 项断言）**：`bash run_finance_demo.sh`
-- 单元/接口测试：`bash run_tests.sh`（34 个测试用例：附件 11 + 渠道 7 + 财务存储 13 + 财务 HTTP 3）
+- **投票发布审查一键演示（约 120 人 / 20 片区重叠分组连续发布 + 跨片区发布，68 项断言）**：
+  `bash run_ballot_demo.sh`（约 5 秒）
+- 单元/接口测试：`bash run_tests.sh`（70 个测试用例：附件 11 + 渠道 7 + 财务存储 13 +
+  财务 HTTP 3 + 隐私求解器 10 + 投票存储 19 + 投票 HTTP 7）
 - 附件手工 curl 走查：`bash scripts/curl_walkthrough.sh`
 - 财务手工 curl 走查：`bash scripts/finance_curl_walkthrough.sh`
+- 投票发布审查手工 curl 走查：`bash scripts/ballot_curl_walkthrough.sh`
 
 ---
 
@@ -452,3 +457,129 @@ bash scripts/finance_curl_walkthrough.sh             # 手工 curl 全流程（�
 做快速并发/状态机断言；`tests/test_finance_api.py` 起真实渠道 HTTP 与财务 HTTP
 线程服务并模拟财务服务重启；两个演示脚本则以真实子进程、真实端口、真实 SQLite
 文件复跑题目指定的完整剧情。
+
+---
+
+## 9. 二选一问题分组发布隐私审查（新增功能）
+
+投票域与附件/财务域**同进程、同数据库、同身份体系**：新增表均在
+`service.sqlite3` 内（`ballot_*` 前缀），复用 `surveys` / `actors` /
+`audit_log`，不引入新依赖。代码分两层：
+
+- `service/privacy.py`：纯逻辑隐私求解器。把每份已发布记录看成一条
+  0-1 线性方程 `sum(答复版本) == 赞成票数`，按连通分量分解，用两阶段边界
+  传播 + MRV 分支 + 位掩码记忆化做可行性搜索，并在**一次回溯**里收集每个
+  版本在所有可行解中能取到的值（`value_coverage`），从而线性而非按变量
+  重复搜索地判定双向可取值。
+- `service/ballot.py`：持久化与领域规则。问题/名单、版本化答复、撤回、
+  带审查的发布事务；`service/server.py` 暴露 HTTP 路由与角色隔离。
+
+### 9.1 题目规则 → 实现与证据
+
+| 题目要求 | 实现位置 | 演示/测试证据 |
+|---|---|---|
+| 管理员登记一道二选一问题及参与名单 | `BallotStore.create_question`（`ballot_questions` + `ballot_roster`，名单去重、校验受访者角色）；`POST /admin/surveys/{sid}/ballot-questions` | 演示第 1 步登记 120 人名单；`test_ballot_store.py::test_only_roster_members_may_answer` |
+| 受访者只能提交/更新自己的答复（0/1） | `submit_answer` 校验名单成员身份；HTTP 路由强制 `respondent` 角色且用令牌中的 actor id，无法代答 | `test_ballot_api.py::test_role_enforcement_on_every_ballot_endpoint`、`test_respondent_can_only_manage_their_own_answer` |
+| 每次有意提交的新答复都有新版本标识，即使答案相同 | 每次插入新 `ballot_submissions` 行并生成新 `ver_…`，答案相同也不例外 | `test_each_deliberate_submission_gets_a_new_version_even_with_same_answer` |
+| 原样重送同一提交编号返回原版本；同编号换答案报冲突 | `submission_id` 是幂等键（`UNIQUE(调查,问题,受访者,submission_id)`）：同号同答返回原版本 `replayed=true`，同号异答 `409 SUBMISSION_CONFLICT`，原答复保持当前 | `test_resending_same_submission_id_returns_original_version`、`test_same_submission_id_with_another_answer_conflicts` |
+| 未重新作答的版本在不同统计里用同一标识 | 发布只引用 `ballot_publication_versions.version_id`；版本行不可变，同一版本跨记录恒为同一答案 | `test_reanswer_changes_snapshot_but_old_publication_is_immutable` |
+| 可撤回答复，阻止用于今后发布；撤回后可重答 | `withdraw_answer` 删 `ballot_answers` 当前指针、把版本置 `withdrawn`，但保留全部历史版本行；重答即一次新提交（新版本） | `test_withdrawal_blocks_future_publication_but_keeps_history`、`test_reanswer_after_withdrawal_creates_fresh_independent_version`；演示第 6 步 |
+| 发布用各人**当前**答复；组员互不重复且都有未撤回答复 | 单个 `BEGIN IMMEDIATE` 事务内快照当前版本；重复组员 `400 DUPLICATE_MEMBER`，无当前答复 `409 MEMBER_NO_ACTIVE_ANSWER`，非名单 `409 MEMBER_NOT_IN_ROSTER` | `test_duplicate_member_in_request_is_rejected`、`test_member_outside_roster_is_rejected` |
+| 对外工作人员只查获准发布记录，含发布编号、版本标识、赞成票数，无个人答案 | `GET /staff/ballot-publications` 要求 `staff` 角色；`_public_view` 仅保留 `publication_id`/`version_id`/计数，剔除 `answer` 与 `respondent_id` | `test_staff_view_has_versions_and_count_but_no_individual_answers`（断言序列化结果不含 answer/respondent）；演示第 5 步 |
+| 已发布内容永久保留；更正/撤回只影响今后取哪个版本 | 发布表与版本引用只增不改不删；重答产生新版本，旧发布永久保留旧标识 | `test_reanswer_changes_snapshot_but_old_publication_is_immutable`、演示第 6 步“旧版本仍在历史中” |
+| 同发布编号+同名单重放原结果；换名单报冲突 | `ballot_publications.publication_id` 主键 + `request_member_key`；同键重放 `replayed=true`，异键 `409 PUBLICATION_ID_PAYLOAD_MISMATCH` | `test_replay_same_id_and_members_returns_stored_result`、`test_same_id_with_different_members_conflicts` |
+| 审查：加入拟发布记录后，每个出现的版本都存在取 0 和取 1 的、符合全部计数的分配 | `privacy.bivalence_report` → 每分量 `value_coverage`；任一版本只剩单值即拒绝 `422 PUBLICATION_REVIEW_REJECTED`，`details.report.forced` 给出被强制版本与取值 | `test_privacy.py` 全部 10 例；`test_history_can_turn_a_safe_group_into_a_rejected_one`；演示第 7 步三条记录陷阱 |
+| 拒绝不产生可见发布记录 | 拒绝路径 `conn.rollback()`，只写一条审计；GET 该编号返回 404 | `test_unanimous_publication_is_refused_and_leaves_no_record`、演示 `refused trap record left no visible publication` |
+| 只依据服务公开信息（版本标识+计数），不推断读者另有知识 | 求解器的输入只有版本变量和各记录计数，不接入任何外部先验 | `service/privacy.py` 模块文档与 `Constraint` 模型 |
+| 答复变化与发布并发对应同一先后顺序；两条各自安全合并暴露的请求不能都成功 | 所有写操作经进程内 `RLock` + SQLite `BEGIN IMMEDIATE` 写锁串行化；审查覆盖合并后系统的**全部**版本，后提交者必看到先提交者的记录并被拒 | `test_concurrent_publications_that_jointly_expose_answer_cannot_both_commit`、`test_concurrent_answer_updates_serialize_into_distinct_versions` |
+| 重启后用完整过去发布记录判定 | 历史全部落盘；重启后 `BallotStore` 从 `ballot_publications` 重建约束再审查 | `test_restart_reviews_against_complete_history`、`test_ballot_api.py::test_restart_reviews_against_persisted_history_and_replays`；演示第 9 步真实子进程重启 |
+
+### 9.2 数据模型（`service.sqlite3` 内，前缀 `ballot_`）
+
+- `ballot_questions(survey_id, question_id, question_text, …)` 与
+  `ballot_roster(survey_id, question_id, respondent_id, position)`：问题与参与名单。
+- `ballot_submissions(version_id PK, …, answer CHECK(0/1), seq, status active/withdrawn,
+  submission_id, …)`：**不可变**版本流水；`UNIQUE(调查,问题,受访者,submission_id)`
+  实现提交编号幂等，`UNIQUE(…,seq)` 保证版本单调。
+- `ballot_answers(…, version_id UNIQUE, PRIMARY KEY(调查,问题,受访者))`：每人当前
+  答复指针；撤回即删行，历史 `ballot_submissions` 行保留。
+- `ballot_publications(publication_id PK, member_count, yes_count CHECK(0..member_count),
+  request_member_key, review_json, …)` 与
+  `ballot_publication_versions(publication_id, seq, respondent_id, version_id)`：
+  永久发布记录及其引用的版本标识。`review_json` 留存当时的审查证据。
+
+### 9.3 发布审查时序（单事务）
+
+1. `BEGIN IMMEDIATE` 取写锁，串行化所有发布与答复写操作；
+2. 命中同 `publication_id`：同名单直接重放，异名单 `409`；
+3. 逐成员原子快照当前版本，计算精确 `yes_count`；任一成员无未撤回答复即报错回滚；
+4. 从全部历史发布构造 `Constraint` 列表，叠加候选记录，调用
+   `privacy.review_candidate`；
+5. 审查不通过：写一条 `ballot.publication.rejected` 审计后 **rollback**，返回
+   `422` 与 `forced` 版本清单，不留下任何可见发布；
+6. 审查通过：插入发布主行与版本引用、写审计、commit。
+
+### 9.4 隐私求解器要点（`service/privacy.py`）
+
+- 每份记录是约束 `Σ x_v = k`，`x_v ∈ {0,1}`；同一版本跨记录是同一变量，不同
+  版本（含同一人撤回后的新版本）是相互独立的变量。
+- 先用并查集把约束图拆成**连通分量**：分量间无共享变量，一个版本是否被强制
+  只取决于它所在分量。
+- 分量内把每个变量的域（两 bit）打包进一个整数作为状态键：两阶段边界传播
+  （每轮基于稳定快照推断后统一应用，避免同轮串扰）+ MRV 分支 + 记忆化。
+- `value_coverage` 在**一次回溯**中汇总每个变量在可行解里出现过的值；全部变量
+  都见过 0 和 1 即提前结束。只剩单 bit 的变量就是外界可确定答案的被强制版本。
+- 设 `DEFAULT_NODE_LIMIT` 预算，超出则抛 `ReviewTooComplex`，HTTP 层映射为
+  `503 REVIEW_TOO_COMPLEX`，不会让管理员请求无限挂起。
+
+### 9.5 一键演示剧情（`bash run_ballot_demo.sh`，68 项断言，约 5 秒）
+
+产物在 `runs/ballot-demo/`：`service.sqlite3`（含全部投票表与审计）、
+`ballot-server.log` / `ballot-server-2.log`（重启前后两代进程）、
+`BALLOT_DEMO_RESULT.json`（断言明细 + 各发布决定 + 被强制版本）。
+
+1. 建调查、120 个受访者（20 片区 × 6 人，相邻片区 2 人重叠）与一道二选一问题；
+2. 120 人按确定性模式各提交一次答复（60 赞成 / 60 反对）；
+3. 20 个片区各自连续发布全组（6 人）与重叠子组（4 人），共 40 次发布全部通过审查；
+4. 一个“单独看安全”的小分组在历史约束下被判定，产生干净的接受/拒绝决定；
+5. 对外工作人员视图只有版本标识与计数，断言不含任何 `answer`/`respondent`，且
+   管理员令牌在 staff 端口被 403；
+6. 一名见证人撤回（引用其当前答复的发布被 `MEMBER_NO_ACTIVE_ANSWER` 拒）后重答，
+   得到独立新版本，同时断言**旧版本仍永久留在发布历史中继续参与审查**；
+7. 确定性“两条各自安全、合并即暴露”陷阱：`(a,b)=1`、`(a,c)=1` 先后通过，第三条
+   `(b,c)=0` 会把 `a` 强制为 1，被 `PUBLICATION_REVIEW_REJECTED` 拒且无可见记录；
+8. 一次跨两个片区的发布（去重后）产生干净决定；
+9. 真实子进程重启后，工作人员仍见全部发布、审查依据完整历史、原编号+同名单重放成功。
+
+### 9.6 投票域路由与错误码
+
+| 方法 | 路径 | 角色 | 说明 |
+|---|---|---|---|
+| POST | `/admin/surveys/{sid}/ballot-questions` | admin | 登记问题与参与名单 |
+| GET | `/admin/surveys/{sid}/ballot-questions[/{qid}]` | admin | 列出/查看问题（含名单） |
+| POST | `/admin/surveys/{sid}/ballot-questions/{qid}/publications` | admin | 请求发布（审查通过 201 / 重放 200 / 拒绝 422 / 冲突 409） |
+| GET | `/admin/ballot-publications[/{pid}]` | admin | 管理员查看发布（含 respondent 与 review 细节） |
+| POST | `/respondent/surveys/{sid}/ballot-questions/{qid}/answer` | respondent | 提交/更新本人答复（带 `submission_id` 幂等键） |
+| DELETE | 同上 `/answer` | respondent | 撤回本人当前答复（幂等） |
+| GET | 同上 `/answer` | respondent | 查看本人当前答复 |
+| GET | 同上 `/submissions` | respondent | 查看本人全部历史版本 |
+| GET | `/staff/ballot-publications[/{pid}]` | **staff** | 对外视图：仅发布编号、版本标识、赞成/反对计数 |
+
+新增错误码：`BAD_BALLOT_ID/BAD_QUESTION_TEXT/BAD_ROSTER/BAD_ANSWER(400)`、
+`DUPLICATE_ROSTER_MEMBER/DUPLICATE_MEMBER(400)`、`QUESTION_EXISTS(409)`、
+`NOT_YOUR_QUESTION(403)`、`QUESTION_NOT_FOUND(404)`、
+`SUBMISSION_CONFLICT(409)`、`MEMBER_NOT_IN_ROSTER/MEMBER_NO_ACTIVE_ANSWER(409)`、
+`PUBLICATION_ID_PAYLOAD_MISMATCH(409)`、`PUBLICATION_REVIEW_REJECTED(422)`、
+`REVIEW_TOO_COMPLEX(503)`。
+
+### 9.7 测试与手工操作
+
+```bash
+bash run_tests.sh                                              # 70 个用例全量
+python3 -m unittest tests.test_privacy -v                      # 仅隐私求解器（10 个）
+python3 -m unittest tests.test_ballot_store -v                # 投票存储/版本/撤回/并发/重启（19 个）
+python3 -m unittest tests.test_ballot_api -v                  # 投票 HTTP + RBAC + 真实重启（7 个）
+bash run_ballot_demo.sh                                        # 120 人 / 20 片区端到端演示
+bash scripts/ballot_curl_walkthrough.sh                       # 手工 curl 全流程
+```
+

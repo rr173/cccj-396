@@ -24,6 +24,7 @@ import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlparse
 
+from .ballot import BallotStore
 from .channel import ChannelClient
 from .errors import ServiceError, forbidden, gone, not_found, unauthorized
 from .finance import FinanceStore
@@ -37,7 +38,7 @@ class SurveyHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
 
     def __init__(self, server_address, handler_class, store: Store, admin_token: str,
-                 finance: FinanceStore | None = None):
+                 finance: FinanceStore | None = None, ballot: BallotStore | None = None):
         super().__init__(server_address, handler_class)
         self.store = store
         self.admin_token = admin_token
@@ -45,6 +46,7 @@ class SurveyHTTPServer(ThreadingHTTPServer):
             channel_url = os.environ.get("SURVEY_CHANNEL_URL", "http://127.0.0.1:18091")
             finance = FinanceStore(store.db_path, ChannelClient(channel_url))
         self.finance = finance
+        self.ballot = ballot or BallotStore(store.db_path)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -146,6 +148,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_PUT(self) -> None:  # noqa: N802
         self._dispatch("PUT")
 
+    def do_DELETE(self) -> None:  # noqa: N802
+        self._dispatch("DELETE")
+
     def _dispatch(self, method: str) -> None:
         path = self._path()
         try:
@@ -208,6 +213,30 @@ class Handler(BaseHTTPRequestHandler):
             ("POST", r"^/finance/payments/(?P<pno>[^/]+)/reconcile$", self.h_fin_reconcile),
             ("POST", r"^/finance/reconcile-all$", self.h_fin_reconcile_all),
             ("GET", r"^/finance/audit$", self.h_fin_audit),
+
+            # ------------------------------------------------------- ballot review
+            ("POST", r"^/admin/surveys/(?P<sid>[^/]+)/ballot-questions$",
+             self.h_ballot_create_question),
+            ("GET", r"^/admin/surveys/(?P<sid>[^/]+)/ballot-questions$",
+             self.h_ballot_list_questions),
+            ("GET", r"^/admin/surveys/(?P<sid>[^/]+)/ballot-questions/(?P<qid>[^/]+)$",
+             self.h_ballot_get_question),
+            ("POST", r"^/admin/surveys/(?P<sid>[^/]+)/ballot-questions/(?P<qid>[^/]+)/publications$",
+             self.h_ballot_request_publication),
+            ("GET", r"^/admin/ballot-publications$", self.h_ballot_admin_list),
+            ("GET", r"^/admin/ballot-publications/(?P<pid>[^/]+)$",
+             self.h_ballot_admin_get),
+            ("POST", r"^/respondent/surveys/(?P<sid>[^/]+)/ballot-questions/(?P<qid>[^/]+)/answer$",
+             self.h_ballot_submit),
+            ("DELETE", r"^/respondent/surveys/(?P<sid>[^/]+)/ballot-questions/(?P<qid>[^/]+)/answer$",
+             self.h_ballot_withdraw),
+            ("GET", r"^/respondent/surveys/(?P<sid>[^/]+)/ballot-questions/(?P<qid>[^/]+)/answer$",
+             self.h_ballot_my_answer),
+            ("GET", r"^/respondent/surveys/(?P<sid>[^/]+)/ballot-questions/(?P<qid>[^/]+)/submissions$",
+             self.h_ballot_my_submissions),
+            ("GET", r"^/staff/ballot-publications$", self.h_ballot_staff_list),
+            ("GET", r"^/staff/ballot-publications/(?P<pid>[^/]+)$",
+             self.h_ballot_staff_get),
         ]
         import re
         for route_method, pattern, handler in routes:
@@ -545,10 +574,134 @@ class Handler(BaseHTTPRequestHandler):
         self._send_json(200, {"audit": self.server.finance.finance_audit_tail(min(limit, 500))})
 
 
+    # ------------------------------------------------------------------ ballot
+    def h_ballot_create_question(self, sid: str) -> None:
+        actor = self._actor("admin")
+        b = self._json_body()
+        try:
+            question = self.server.ballot.create_question(
+                survey_id=sid, question_id=b["question_id"],
+                question_text=b["question_text"], respondent_ids=b["respondent_ids"],
+                actor_id=actor["id"])
+        except KeyError as exc:
+            raise ServiceError(400, "BAD_REQUEST", f"missing field {exc}") from exc
+        self._send_json(201, question)
+
+    def h_ballot_list_questions(self, sid: str) -> None:
+        self._actor("admin")
+        questions = self.server.ballot.list_questions(sid)
+        self._send_json(200, {"questions": questions, "count": len(questions)})
+
+    def h_ballot_get_question(self, sid: str, qid: str) -> None:
+        self._actor("admin")
+        question = self.server.ballot.get_question(sid, qid)
+        if question is None:
+            raise not_found("QUESTION_NOT_FOUND", f"question {qid} of survey {sid} not found")
+        self._send_json(200, question)
+
+    def h_ballot_request_publication(self, sid: str, qid: str) -> None:
+        actor = self._actor("admin")
+        b = self._json_body()
+        try:
+            result = self.server.ballot.request_publication(
+                survey_id=sid, question_id=qid, publication_id=b["publication_id"],
+                member_ids=b["members"], actor_id=actor["id"])
+        except KeyError as exc:
+            raise ServiceError(400, "BAD_REQUEST", f"missing field {exc}") from exc
+        status = 200 if result.get("replayed") else 201
+        self._send_json(status, result)
+
+    def h_ballot_admin_list(self) -> None:
+        self._actor("admin")
+        qs = parse_qs(urlparse(self.path).query)
+        publications = self.server.ballot.list_publications(
+            survey_id=qs.get("survey_id", [None])[0],
+            question_id=qs.get("question_id", [None])[0])
+        self._send_json(200, {"publications": publications, "count": len(publications)})
+
+    def h_ballot_admin_get(self, pid: str) -> None:
+        self._actor("admin")
+        publication = self.server.ballot.get_publication(pid)
+        if publication is None:
+            raise not_found("PUBLICATION_NOT_FOUND", f"publication {pid} not found")
+        self._send_json(200, publication)
+
+    def h_ballot_submit(self, sid: str, qid: str) -> None:
+        actor = self._actor("respondent")
+        b = self._json_body()
+        try:
+            result = self.server.ballot.submit_answer(
+                survey_id=sid, question_id=qid, respondent_id=actor["id"],
+                answer=b["answer"], submission_id=b["submission_id"])
+        except KeyError as exc:
+            raise ServiceError(400, "BAD_REQUEST", f"missing field {exc}") from exc
+        self._send_json(200 if result.get("replayed") else 201, result)
+
+    def h_ballot_withdraw(self, sid: str, qid: str) -> None:
+        actor = self._actor("respondent")
+        b = self._json_body() if int(self.headers.get("Content-Length") or 0) else {}
+        result = self.server.ballot.withdraw_answer(
+            survey_id=sid, question_id=qid, respondent_id=actor["id"],
+            reason=b.get("reason"))
+        self._send_json(200, result)
+
+    def h_ballot_my_answer(self, sid: str, qid: str) -> None:
+        actor = self._actor("respondent")
+        result = self.server.ballot.my_answer(
+            survey_id=sid, question_id=qid, respondent_id=actor["id"])
+        if result is None:
+            self._send_json(200, {"survey_id": sid, "question_id": qid,
+                                  "respondent_id": actor["id"], "current": None})
+        else:
+            self._send_json(200, {"survey_id": sid, "question_id": qid,
+                                  "respondent_id": actor["id"], "current": result})
+
+    def h_ballot_my_submissions(self, sid: str, qid: str) -> None:
+        actor = self._actor("respondent")
+        submissions = self.server.ballot.my_submissions(
+            survey_id=sid, question_id=qid, respondent_id=actor["id"])
+        self._send_json(200, {"submissions": submissions, "count": len(submissions)})
+
+    @staticmethod
+    def _public_view(publication: dict) -> dict:
+        """Strip anything beyond publication id, version ids and the count."""
+        return {
+            "publication_id": publication["publication_id"],
+            "survey_id": publication["survey_id"],
+            "question_id": publication["question_id"],
+            "yes_count": publication["yes_count"],
+            "no_count": publication["no_count"],
+            "member_count": publication["member_count"],
+            "created_at": publication["created_at"],
+            "members": [
+                {"seq": m["seq"], "version_id": m["version_id"]}
+                for m in publication["members"]
+            ],
+        }
+
+    def h_ballot_staff_list(self) -> None:
+        self._actor("staff")
+        qs = parse_qs(urlparse(self.path).query)
+        publications = self.server.ballot.list_publications(
+            survey_id=qs.get("survey_id", [None])[0],
+            question_id=qs.get("question_id", [None])[0])
+        view = [self._public_view(p) for p in publications]
+        self._send_json(200, {"publications": view, "count": len(view)})
+
+    def h_ballot_staff_get(self, pid: str) -> None:
+        self._actor("staff")
+        publication = self.server.ballot.get_publication(pid)
+        if publication is None:
+            raise not_found("PUBLICATION_NOT_FOUND", f"publication {pid} not found")
+        self._send_json(200, self._public_view(publication))
+
+
 def create_server(store: Store, host: str = "127.0.0.1", port: int = 8080,
                   admin_token: str = "admin-dev-token", *,
-                  finance: FinanceStore | None = None) -> SurveyHTTPServer:
-    return SurveyHTTPServer((host, port), Handler, store, admin_token, finance=finance)
+                  finance: FinanceStore | None = None,
+                  ballot: BallotStore | None = None) -> SurveyHTTPServer:
+    return SurveyHTTPServer((host, port), Handler, store, admin_token,
+                            finance=finance, ballot=ballot)
 
 
 def main(argv: list[str] | None = None) -> None:
