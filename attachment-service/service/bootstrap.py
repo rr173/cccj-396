@@ -26,6 +26,7 @@ SEED_ACTORS = [
     ("arb-01", "arbitrator", "争议仲裁员 林", "demo-token-arb-01"),
     ("staff-01", "staff", "对外工作人员 周", "demo-token-staff-01"),
     ("fin-01", "finance", "财务人员 钱会计", "demo-token-fin-01"),
+    ("sched-01", "scheduler", "排班调度员 郑调度", "demo-token-sched-01"),
 ]
 
 

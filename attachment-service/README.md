@@ -1,4 +1,4 @@
-# 社区调查服务：附件上传访问 + 访谈补助财务发放 + 二选一问题分组发布隐私审查（可复跑）
+# 社区调查服务：附件上传访问 + 访谈补助财务发放 + 二选一问题分组发布隐私审查 + 入户访谈日排班（可复跑）
 
 一个**仅依赖 Python 3.10+ 标准库**的社区调查中心本地服务：在原有附件断线采集、
 断点续传、受访者授权/撤回、争议保全、公开索引失效与清理留存能力，以及**访谈
@@ -15,11 +15,15 @@
 - **财务一键演示（题目指定剧情，118 项断言）**：`bash run_finance_demo.sh`
 - **投票发布审查一键演示（约 120 人 / 20 片区重叠分组连续发布 + 跨片区发布，68 项断言）**：
   `bash run_ballot_demo.sh`（约 5 秒）
-- 单元/接口测试：`bash run_tests.sh`（70 个测试用例：附件 11 + 渠道 7 + 财务存储 13 +
-  财务 HTTP 3 + 隐私求解器 10 + 投票存储 19 + 投票 HTTP 7）
+- 单元/接口测试：`bash run_tests.sh`（113 个测试用例：附件 11 + 渠道 7 + 财务存储 13 +
+  财务 HTTP 3 + 隐私求解器 10 + 投票存储 19 + 投票 HTTP 7 + 排程引擎 16 +
+  排班存储 20 + 排班 HTTP 6）
 - 附件手工 curl 走查：`bash scripts/curl_walkthrough.sh`
 - 财务手工 curl 走查：`bash scripts/finance_curl_walkthrough.sh`
 - 投票发布审查手工 curl 走查：`bash scripts/ballot_curl_walkthrough.sh`
+- 日排班手工 curl 走查：`bash scripts/scheduling_curl_walkthrough.sh`
+- **日排班一键演示（口译员改班重排 + 跨片区赶不上的安排，81 项断言）**：
+  `bash run_scheduling_demo.sh`
 
 ---
 
@@ -583,3 +587,128 @@ bash run_ballot_demo.sh                                        # 120 人 / 20 �
 bash scripts/ballot_curl_walkthrough.sh                       # 手工 curl 全流程
 ```
 
+
+---
+
+## 10. 入户访谈日排班（新增功能）
+
+排班域与附件/财务/投票域**同进程、同数据库、同身份体系**：新增 `scheduler`
+角色（旧库启动时自动重建 `actors` 表完成迁移，不丢令牌），新增表均带
+`sched_` 前缀，复用 `surveys` / `actors` / `audit_log`，不引入新依赖。代码分两层：
+
+- `service/planner.py`：纯逻辑排程引擎。把一天的请求、班次、片区车程转成
+  可执行行程，用带 MRV 变量排序、分支限界和节点预算的精确 DFS 做**字典序
+  优化**——先最大化按原时服务的已确认预约数，再最大化总排上请求数；同优行程
+  用确定性的紧凑度/人员次序决胜，全程不依赖 Python 哈希随机化（跨
+  `PYTHONHASHSEED` 结果一致）。
+- `service/scheduling.py`：持久化与领域规则。请求/班次/车程/行程/确认的
+  事务、行程失效、人员更换与协调视图；`service/server.py` 暴露 HTTP 路由与
+  角色隔离。
+
+### 10.1 题目规则 → 实现与证据
+
+| 题目要求 | 实现位置 | 演示/测试证据 |
+|---|---|---|
+| 调度员按调查+日期登记请求；同一受访者同调查同天仅一项，含片区、可访起止、正整数分钟时长、口译需求与语种 | `SchedulingStore.register_request`（`UNIQUE(survey_id,plan_date,respondent_id)`、时长正整数 CHECK、语种校验）；`POST /scheduler/.../requests` | 演示第 2 步重复登记返回 `409 REQUEST_EXISTS`；`test_one_request_per_respondent_per_day`、`test_duration_must_be_positive_integer`、`test_interpreter_request_requires_language` |
+| 每人当天至多一个班次，写明访谈员/口译员、上下班时间、起讫片区，口译员带可服务语种 | `register_shift`（`UNIQUE(survey_id,plan_date,person_id)`、口译员语种必填、人员角色校验） | `test_one_shift_per_person_per_day_and_interpreter_languages`、`test_unsuitable_actor_role_rejected` |
+| 登记片区间单程车程，往返可不同；缺车程方向不可用，片区内为零 | `sched_travel` 有向主键 `(survey,date,from_area,to_area)`；`TravelIndex.trip` 同区返回 0、无向返回 `None` | 演示第 3 步 A→B 30 / B→A 45；`test_travel_is_directional_and_upserted`、`test_missing_travel_direction_is_unusable` |
+| 开访时间按 15 分钟刻度，整段访谈落在可访时段与班次内 | `_grid_starts` 按 15 分钟对齐；`_person_can_attend` 同时校验可访窗口与班次边界 | `test_starts_snap_to_15_minute_grid`；演示断言每个 `start_min % 15 == 0` |
+| 每次访谈一名访谈员；需口译时一名合适语种口译员全程同时在场；两人不同 | `_options_for` 枚举访谈员×合格口译员组合，语种匹配、同一人不得兼两角色 | `test_interpreter_language_must_match`；`test_replace_interpreter_requires_language` |
+| 行程留足上班点→首访、相邻访谈之间、末访→下班点车程 | `_PersonState` 维护末片区/末时刻，`_person_can_attend` 校验到达腿，`_return_legs_ok` 校验返程腿 | `test_first_leg_from_shift_start_area`、`test_two_visits_chained_with_drive_between`、`test_asymmetric_travel_both_legs_checked` |
+| 调度员生成并启用新行程；同调查/日仅一个 active | `generate_itinerary` 生成 draft，`activate_itinerary` 启用并把旧 active 置 invalid | `test_full_plan_activate_confirm_flow`；演示第 4 步 |
+| 受访者查看本人当前安排，并对所见那份行程确认开访时间 | `respondent_view` + `confirm`（确认的是 active 行程条目里的开始时刻） | `test_plan_confirm_and_respondent_view`；演示第 5 步 |
+| 一经确认，只有本人取消确认后才重新作为待确认请求排期 | `cancel_confirmation` 置回 pending 并清锁定时刻；已确认请求禁止编辑（`REQUEST_CONFIRMED_LOCKED`） | `test_cancel_confirmation_returns_request_to_pending_pool`、`test_confirmed_request_cannot_be_edited`；演示第 9 步 |
+| 班次、车程或待确认请求变更后旧行程失效，已确认预约仍可查 | 三类写操作在同一 `BEGIN IMMEDIATE` 事务内调用 `_invalidate_active_locked`；`confirmed_appointments` 永久可查并标注所在行程状态 | `test_shift_change_invalidates_active_itinerary`、`test_travel_and_pending_request_changes_invalidate`；演示第 6 步 |
+| 已失效行程不能接受新确认 | `confirm` 要求存在 active 行程且条目在其中，否则 `409 NO_ACTIVE_ITINERARY`；invalid 行程禁止启用 `ITINERARY_INVALID` | `test_invalid_itinerary_rejects_new_confirmation`；演示第 6 步 |
+| 重排先尽量多保已确认预约按原时服务，再尽量多排待确认请求 | `plan_day` 字典序目标 `(已确认排上数, 总排上数)`，已确认请求只有锁定时刻一个候选 | `test_confirmed_priority_is_lexicographic`、`test_replan_keeps_confirmed_at_original_time_first` |
+| 同优行程任选一份 | 确定性决胜（紧凑度+人员 id 次序），跨哈希种子结果一致 | 全量测试在 `PYTHONHASHSEED=0/1` 下均通过；`for seed in 0..7` 复跑演示脚本一致 |
+| 行程列出每人访谈顺序、各访谈时间与到场人员 | 行程载荷含 `assignments` 与按人聚合的 `person_itineraries[].order` | 演示第 4 步“each working person has an ordered visit list” |
+| 区分仍缺人手的已确认预约与尚未排上的待确认请求；前者保留原时、可再协调 | 载荷分 `unstaffed_confirmed`（带锁定时刻、`reason` 与 `missing_roles`）与 `unscheduled_pending`；协调视图同构 | `test_unstaffed_confirmed_keeps_time_and_is_recoordidable`、`test_coordination_view_lists_work_needed` |
+| 调度员可更换到场人员 | `replace_staff` 在不重跑全局优化下换人，并复核班次边界、语种、双向车程与人员时间冲突 | `test_replace_staff_enforces_hard_rules`、HTTP 测试 `test_staff_replacement_over_http`；演示第 8 步 |
+| 改班、启用行程、确认相互竞争可解释为同一操作先后顺序 | 进程内 `RLock` + SQLite `BEGIN IMMEDIATE` 写锁串行化所有变更，失效/确认/启用均在事务内完成 | 全部门店写操作经同一把锁；存储测试覆盖连续竞争场景 |
+| 重启后仍能区分已确认预约与当前有效行程 | 状态全部落盘；重开 `SchedulingStore` 后 active 行程与 confirmed 预约分别可查 | `test_reopen_store_preserves_state`、HTTP `test_restart_distinguishes_confirmed_and_active_itinerary`；演示第 10 步真实子进程重启 |
+
+### 10.2 数据模型（`service.sqlite3` 内，前缀 `sched_`）
+
+- `sched_requests(id, survey_id, plan_date, respondent_id, area, avail_from,
+  avail_to, duration_min, interpreter_required, language, status
+  ∈ pending|confirmed, confirmed_start, confirmed_itinerary_id, seq, version, …)`，
+  `UNIQUE(survey_id, plan_date, respondent_id)`；`seq` 是稳定登记序号，保证
+  排程次序不依赖随机 id。
+- `sched_shifts(id, survey_id, plan_date, person_id, role
+  ∈ interviewer|interpreter, shift_from, shift_to, start_area, end_area,
+  languages_json, version, …)`，`UNIQUE(survey_id, plan_date, person_id)`。
+- `sched_travel(survey_id, plan_date, from_area, to_area, travel_min, version, …)`，
+  有向主键，同区不登记（恒为零）。
+- `sched_itineraries(id, survey_id, plan_date, status ∈ draft|active|invalid,
+  plan_json, generation, superseded_by, invalidated_reason, …)` 与
+  `sched_itinerary_entries(itinerary_id, request_id, seq, start_min, end_min,
+  interviewer_id, interpreter_id)`。行程快照不可变改写；换人只改当前 draft/active。
+
+### 10.3 排程时序与失效语义
+
+1. 登记/修改请求、班次、车程：短事务 `BEGIN IMMEDIATE` 写库，并在同事务把
+   当天 active 行程置 `invalid`（记录 `invalidated_reason`）。
+2. 生成行程：读取当天全部请求/班次/车程 → `plan_day` 精确搜索 → 写 draft
+   行程与条目，另跑一次“仅已确认”诊断计划，用于区分
+   `missing_qualified_shift`（无班次能独立覆盖）与 `resource_contention`
+   （班次够但已确认预约互相争抢）。
+3. 启用：把目标置 active，原 active 置 invalid 并记 `superseded_by`。
+4. 确认：只接受 active 行程里存在的条目，锁定该条目的开始时刻；取消确认
+   后请求回到 pending 池并使 active 行程失效。
+5. 重排：已确认请求只能在锁定时刻排，排不上的保留原时进入
+   `unstaffed_confirmed`；待确认请求在已确认目标达成后再最大化。
+
+### 10.4 一键演示剧情（`bash run_scheduling_demo.sh`，81 项断言）
+
+产物在 `runs/scheduling-demo/`：`service.sqlite3`、两代服务日志、
+`SCHEDULING_DEMO_RESULT.json`。剧情依次覆盖：建调查/角色 → 登记 4 个请求
+（含两个维吾尔语口译需求、一个 B 片区、一个紧窗口跨片区）→ 有向车程 →
+5 个班次 → 生成启用行程 → 4 名受访者确认 → **场景 A：口译员 ip1 改晚班，
+旧行程失效、新确认被拒、重排保留可覆盖预约原时、失去口译的住户列入协调**
+→ 恢复口译班后重新协调 → **场景 B：唯一可及口译员在 B 片区且 B→A 车程
+90 分钟，赶不上 r-cross 的 09:00 窗口，该已确认预约保留原时标记缺口译，
+新增 A 片区口译员后同一时刻重新排上** → 调度员换人（含角色不符 400）→
+受访者取消确认回到待排池 → 真实子进程重启后区分 confirmed 预约与 active 行程。
+
+### 10.5 排班域路由与错误码
+
+| 方法 | 路径 | 角色 | 说明 |
+|---|---|---|---|
+| POST | `/scheduler/surveys/{sid}/days/{date}/requests` | scheduler | 登记访谈请求 |
+| GET | 同目录 `/requests` | scheduler | 列出当天请求（按登记序号） |
+| GET/PUT | `/scheduler/requests/{id}` | scheduler | 查看/修改待确认请求（已确认锁定） |
+| POST | `/scheduler/surveys/{sid}/days/{date}/shifts` | scheduler | 登记人员班次 |
+| GET | 同目录 `/shifts` | scheduler | 列出班次 |
+| GET/PUT | `/scheduler/shifts/{id}` | scheduler | 查看/改班（改后行程失效） |
+| PUT | `/scheduler/surveys/{sid}/days/{date}/travel` | scheduler | upsert 有向单程车程 |
+| GET | 同目录 `/travel` | scheduler | 列出车程 |
+| POST | `.../itineraries/generate` | scheduler | 生成 draft 行程（含协调清单） |
+| GET | `.../itineraries` 与 `/scheduler/itineraries/{id}` | scheduler | 行程列表/详情（含每人顺序） |
+| POST | `/scheduler/itineraries/{id}/activate` | scheduler | 启用行程（旧 active 失效） |
+| POST | `/scheduler/itineraries/{id}/entries/{rid}/replace-staff` | scheduler | 更换到场访谈员/口译员 |
+| GET | `.../coordination` | scheduler | 缺人手已确认 + 未排上待确认协调视图 |
+| GET | `/scheduler/surveys/{sid}/confirmed-appointments[?date=]` | scheduler | 全部已确认预约（含失效行程上的） |
+| GET | `/respondent/surveys/{sid}/days/{date}/arrangement` | respondent | 本人当前安排 |
+| POST | 同目录 `/confirm` | respondent | 确认所见行程的开访时间 |
+| POST | 同目录 `/cancel-confirmation` | respondent | 本人取消确认，回到待排池 |
+
+新增错误码：`BAD_PLAN_DATE/BAD_MINUTE/BAD_DURATION/BAD_AVAILABILITY/BAD_AREA(400)`、
+`BAD_LANGUAGE/BAD_LANGUAGES/BAD_SHIFT_ROLE/BAD_SHIFT_WINDOW(400)`、
+`REQUEST_EXISTS/SHIFT_EXISTS(409)`、`REQUEST_NOT_FOUND/SHIFT_NOT_FOUND/
+ITINERARY_NOT_FOUND/ENTRY_NOT_FOUND(404)`、`REQUEST_CONFIRMED_LOCKED(409)`、
+`NO_ACTIVE_ITINERARY/REQUEST_NOT_IN_ITINERARY/ITINERARY_INVALID(409)`、
+`ACTOR_ROLE_UNSUITABLE(400)`、`NO_SHIFT/ROLE_MISMATCH/LANGUAGE_UNSUPPORTED/
+SAME_PERSON_TWO_ROLES(400)`、`SHIFT_CANNOT_COVER/PERSON_ALREADY_BOOKED(409)`、
+`TRAVEL_DIRECTION_MISSING(409)`、`SCHEDULING_TOO_COMPLEX(503)`。
+
+### 10.6 测试与手工操作
+
+```bash
+bash run_tests.sh                                  # 全量（含排班 42 个用例）
+python3 -m unittest tests.test_planner -v          # 纯排程引擎（16 个）
+python3 -m unittest tests.test_scheduling_store -v # 存储/失效/确认/并发/迁移/重启（20 个）
+python3 -m unittest tests.test_scheduling_api -v   # HTTP + RBAC + 真实重启（6 个）
+bash run_scheduling_demo.sh                        # 两个指定场景端到端演示（81 项断言）
+bash scripts/scheduling_curl_walkthrough.sh        # 手工 curl 全流程
+```

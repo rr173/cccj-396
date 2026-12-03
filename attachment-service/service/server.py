@@ -28,6 +28,7 @@ from .ballot import BallotStore
 from .channel import ChannelClient
 from .errors import ServiceError, forbidden, gone, not_found, unauthorized
 from .finance import FinanceStore
+from .scheduling import SchedulingStore
 from .store import Store, now_iso
 
 MAX_BODY_BYTES = 32 * 1024 * 1024  # demo files are tiny; keep a sane ceiling
@@ -38,7 +39,8 @@ class SurveyHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
 
     def __init__(self, server_address, handler_class, store: Store, admin_token: str,
-                 finance: FinanceStore | None = None, ballot: BallotStore | None = None):
+                 finance: FinanceStore | None = None, ballot: BallotStore | None = None,
+                 scheduling: SchedulingStore | None = None):
         super().__init__(server_address, handler_class)
         self.store = store
         self.admin_token = admin_token
@@ -47,6 +49,7 @@ class SurveyHTTPServer(ThreadingHTTPServer):
             finance = FinanceStore(store.db_path, ChannelClient(channel_url))
         self.finance = finance
         self.ballot = ballot or BallotStore(store.db_path)
+        self.scheduling = scheduling or SchedulingStore(store.db_path)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -237,6 +240,43 @@ class Handler(BaseHTTPRequestHandler):
             ("GET", r"^/staff/ballot-publications$", self.h_ballot_staff_list),
             ("GET", r"^/staff/ballot-publications/(?P<pid>[^/]+)$",
              self.h_ballot_staff_get),
+
+            # ------------------------------------------------------- scheduling
+            ("POST", r"^/scheduler/surveys/(?P<sid>[^/]+)/days/(?P<d>\d{4}-\d{2}-\d{2})/requests$",
+             self.h_sched_register_request),
+            ("GET", r"^/scheduler/surveys/(?P<sid>[^/]+)/days/(?P<d>\d{4}-\d{2}-\d{2})/requests$",
+             self.h_sched_list_requests),
+            ("GET", r"^/scheduler/requests/(?P<rid>[^/]+)$", self.h_sched_get_request),
+            ("PUT", r"^/scheduler/requests/(?P<rid>[^/]+)$", self.h_sched_update_request),
+            ("POST", r"^/scheduler/surveys/(?P<sid>[^/]+)/days/(?P<d>\d{4}-\d{2}-\d{2})/shifts$",
+             self.h_sched_register_shift),
+            ("GET", r"^/scheduler/surveys/(?P<sid>[^/]+)/days/(?P<d>\d{4}-\d{2}-\d{2})/shifts$",
+             self.h_sched_list_shifts),
+            ("GET", r"^/scheduler/shifts/(?P<shid>[^/]+)$", self.h_sched_get_shift),
+            ("PUT", r"^/scheduler/shifts/(?P<shid>[^/]+)$", self.h_sched_update_shift),
+            ("PUT", r"^/scheduler/surveys/(?P<sid>[^/]+)/days/(?P<d>\d{4}-\d{2}-\d{2})/travel$",
+             self.h_sched_upsert_travel),
+            ("GET", r"^/scheduler/surveys/(?P<sid>[^/]+)/days/(?P<d>\d{4}-\d{2}-\d{2})/travel$",
+             self.h_sched_list_travel),
+            ("POST", r"^/scheduler/surveys/(?P<sid>[^/]+)/days/(?P<d>\d{4}-\d{2}-\d{2})/itineraries/generate$",
+             self.h_sched_generate),
+            ("GET", r"^/scheduler/surveys/(?P<sid>[^/]+)/days/(?P<d>\d{4}-\d{2}-\d{2})/itineraries$",
+             self.h_sched_list_itineraries),
+            ("GET", r"^/scheduler/itineraries/(?P<iid>[^/]+)$", self.h_sched_get_itinerary),
+            ("POST", r"^/scheduler/itineraries/(?P<iid>[^/]+)/activate$",
+             self.h_sched_activate),
+            ("POST", r"^/scheduler/itineraries/(?P<iid>[^/]+)/entries/(?P<rid>[^/]+)/replace-staff$",
+             self.h_sched_replace_staff),
+            ("GET", r"^/scheduler/surveys/(?P<sid>[^/]+)/days/(?P<d>\d{4}-\d{2}-\d{2})/coordination$",
+             self.h_sched_coordination),
+            ("GET", r"^/scheduler/surveys/(?P<sid>[^/]+)/confirmed-appointments$",
+             self.h_sched_confirmed),
+            ("GET", r"^/respondent/surveys/(?P<sid>[^/]+)/days/(?P<d>\d{4}-\d{2}-\d{2})/arrangement$",
+             self.h_resp_sched_view),
+            ("POST", r"^/respondent/surveys/(?P<sid>[^/]+)/days/(?P<d>\d{4}-\d{2}-\d{2})/confirm$",
+             self.h_resp_sched_confirm),
+            ("POST", r"^/respondent/surveys/(?P<sid>[^/]+)/days/(?P<d>\d{4}-\d{2}-\d{2})/cancel-confirmation$",
+             self.h_resp_sched_cancel),
         ]
         import re
         for route_method, pattern, handler in routes:
@@ -695,13 +735,170 @@ class Handler(BaseHTTPRequestHandler):
             raise not_found("PUBLICATION_NOT_FOUND", f"publication {pid} not found")
         self._send_json(200, self._public_view(publication))
 
+    # --------------------------------------------------------------- scheduling
+    def h_sched_register_request(self, sid: str, d: str) -> None:
+        actor = self._actor("scheduler")
+        b = self._json_body()
+        try:
+            result = self.server.scheduling.register_request(
+                survey_id=sid, plan_date=d, respondent_id=b["respondent_id"],
+                area=b["area"], avail_from=int(b["avail_from"]),
+                avail_to=int(b["avail_to"]), duration_min=int(b["duration_min"]),
+                interpreter_required=bool(b.get("interpreter_required", False)),
+                language=b.get("language"), actor_id=actor["id"])
+        except KeyError as exc:
+            raise ServiceError(400, "BAD_REQUEST", f"missing field {exc}") from exc
+        self._send_json(201, result)
+
+    def h_sched_list_requests(self, sid: str, d: str) -> None:
+        self._actor("scheduler")
+        items = self.server.scheduling.list_requests(survey_id=sid, plan_date=d)
+        self._send_json(200, {"requests": items, "count": len(items)})
+
+    def h_sched_get_request(self, rid: str) -> None:
+        self._actor("scheduler")
+        req = self.server.scheduling.get_request(rid)
+        if req is None:
+            raise not_found("REQUEST_NOT_FOUND", f"request {rid} not found")
+        self._send_json(200, req)
+
+    def h_sched_update_request(self, rid: str) -> None:
+        actor = self._actor("scheduler")
+        b = self._json_body()
+        result = self.server.scheduling.update_request(
+            rid, area=b.get("area"),
+            avail_from=int(b["avail_from"]) if "avail_from" in b else None,
+            avail_to=int(b["avail_to"]) if "avail_to" in b else None,
+            duration_min=int(b["duration_min"]) if "duration_min" in b else None,
+            interpreter_required=b.get("interpreter_required"),
+            language=b.get("language"), actor_id=actor["id"])
+        self._send_json(200, result)
+
+    def h_sched_register_shift(self, sid: str, d: str) -> None:
+        actor = self._actor("scheduler")
+        b = self._json_body()
+        try:
+            result = self.server.scheduling.register_shift(
+                survey_id=sid, plan_date=d, person_id=b["person_id"],
+                role=b["role"], shift_from=int(b["shift_from"]),
+                shift_to=int(b["shift_to"]), start_area=b["start_area"],
+                end_area=b["end_area"], languages=b.get("languages"),
+                actor_id=actor["id"])
+        except KeyError as exc:
+            raise ServiceError(400, "BAD_REQUEST", f"missing field {exc}") from exc
+        self._send_json(201, result)
+
+    def h_sched_list_shifts(self, sid: str, d: str) -> None:
+        self._actor("scheduler")
+        items = self.server.scheduling.list_shifts(survey_id=sid, plan_date=d)
+        self._send_json(200, {"shifts": items, "count": len(items)})
+
+    def h_sched_get_shift(self, shid: str) -> None:
+        self._actor("scheduler")
+        shift = self.server.scheduling.get_shift(shid)
+        if shift is None:
+            raise not_found("SHIFT_NOT_FOUND", f"shift {shid} not found")
+        self._send_json(200, shift)
+
+    def h_sched_update_shift(self, shid: str) -> None:
+        actor = self._actor("scheduler")
+        b = self._json_body()
+        result = self.server.scheduling.update_shift(
+            shid, role=b.get("role"),
+            shift_from=int(b["shift_from"]) if "shift_from" in b else None,
+            shift_to=int(b["shift_to"]) if "shift_to" in b else None,
+            start_area=b.get("start_area"), end_area=b.get("end_area"),
+            languages=b.get("languages"), actor_id=actor["id"])
+        self._send_json(200, result)
+
+    def h_sched_upsert_travel(self, sid: str, d: str) -> None:
+        actor = self._actor("scheduler")
+        b = self._json_body()
+        try:
+            result = self.server.scheduling.upsert_travel(
+                survey_id=sid, plan_date=d, from_area=b["from_area"],
+                to_area=b["to_area"], travel_min=int(b["travel_min"]),
+                actor_id=actor["id"])
+        except KeyError as exc:
+            raise ServiceError(400, "BAD_REQUEST", f"missing field {exc}") from exc
+        self._send_json(200, result)
+
+    def h_sched_list_travel(self, sid: str, d: str) -> None:
+        self._actor("scheduler")
+        items = self.server.scheduling.list_travel(survey_id=sid, plan_date=d)
+        self._send_json(200, {"travel": items, "count": len(items)})
+
+    def h_sched_generate(self, sid: str, d: str) -> None:
+        actor = self._actor("scheduler")
+        result = self.server.scheduling.generate_itinerary(
+            survey_id=sid, plan_date=d, actor_id=actor["id"])
+        self._send_json(201, result)
+
+    def h_sched_list_itineraries(self, sid: str, d: str) -> None:
+        self._actor("scheduler")
+        items = self.server.scheduling.list_itineraries(survey_id=sid, plan_date=d)
+        self._send_json(200, {"itineraries": items, "count": len(items)})
+
+    def h_sched_get_itinerary(self, iid: str) -> None:
+        self._actor("scheduler")
+        itinerary = self.server.scheduling.get_itinerary(iid)
+        if itinerary is None:
+            raise not_found("ITINERARY_NOT_FOUND", f"itinerary {iid} not found")
+        self._send_json(200, itinerary)
+
+    def h_sched_activate(self, iid: str) -> None:
+        actor = self._actor("scheduler")
+        result = self.server.scheduling.activate_itinerary(iid, actor_id=actor["id"])
+        self._send_json(200, result)
+
+    def h_sched_replace_staff(self, iid: str, rid: str) -> None:
+        actor = self._actor("scheduler")
+        b = self._json_body()
+        result = self.server.scheduling.replace_staff(
+            iid, rid, interviewer_id=b.get("interviewer_id"),
+            interpreter_id=b.get("interpreter_id"), actor_id=actor["id"])
+        self._send_json(200, result)
+
+    def h_sched_coordination(self, sid: str, d: str) -> None:
+        self._actor("scheduler")
+        self._send_json(200, self.server.scheduling.coordination_view(
+            survey_id=sid, plan_date=d))
+
+    def h_sched_confirmed(self, sid: str) -> None:
+        self._actor("scheduler")
+        qs = parse_qs(urlparse(self.path).query)
+        plan_date = qs.get("date", [None])[0]
+        items = self.server.scheduling.confirmed_appointments(
+            survey_id=sid, plan_date=plan_date)
+        self._send_json(200, {"appointments": items, "count": len(items)})
+
+    def h_resp_sched_view(self, sid: str, d: str) -> None:
+        actor = self._actor("respondent")
+        self._send_json(200, self.server.scheduling.respondent_view(
+            survey_id=sid, plan_date=d, respondent_id=actor["id"]))
+
+    def h_resp_sched_confirm(self, sid: str, d: str) -> None:
+        actor = self._actor("respondent")
+        result = self.server.scheduling.confirm(
+            survey_id=sid, plan_date=d, respondent_id=actor["id"])
+        self._send_json(200, result)
+
+    def h_resp_sched_cancel(self, sid: str, d: str) -> None:
+        actor = self._actor("respondent")
+        b = self._json_body() if int(self.headers.get("Content-Length") or 0) else {}
+        result = self.server.scheduling.cancel_confirmation(
+            survey_id=sid, plan_date=d, respondent_id=actor["id"],
+            reason=b.get("reason"))
+        self._send_json(200, result)
+
 
 def create_server(store: Store, host: str = "127.0.0.1", port: int = 8080,
                   admin_token: str = "admin-dev-token", *,
                   finance: FinanceStore | None = None,
-                  ballot: BallotStore | None = None) -> SurveyHTTPServer:
+                  ballot: BallotStore | None = None,
+                  scheduling: SchedulingStore | None = None) -> SurveyHTTPServer:
     return SurveyHTTPServer((host, port), Handler, store, admin_token,
-                            finance=finance, ballot=ballot)
+                            finance=finance, ballot=ballot, scheduling=scheduling)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -719,7 +916,9 @@ def main(argv: list[str] | None = None) -> None:
 
     store = Store(args.data_dir)
     finance = FinanceStore(store.db_path, ChannelClient(args.channel_url))
-    httpd = create_server(store, args.host, args.port, args.admin_token, finance=finance)
+    scheduling = SchedulingStore(store.db_path)
+    httpd = create_server(store, args.host, args.port, args.admin_token,
+                          finance=finance, scheduling=scheduling)
     actual_port = httpd.server_address[1]
     print(json.dumps({"event": "listening", "host": args.host, "port": actual_port,
                       "data_dir": str(store.root), "channel_url": args.channel_url},
